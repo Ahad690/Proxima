@@ -13,12 +13,15 @@
  * the only way to tell those apart from the outside.
  *
  * usage:
- *   node preflight.cjs [--provider claude|chatgpt] [--browser-port 9333] [--port 19222] [--json]
+ *   node preflight.cjs [--provider claude|chatgpt] [--browser-port 9333] [--port 19222] [--json] [--strict-memory]
  *
- * exit 0 = everything reachable, 1 = at least one FAIL. WARNs never fail the run.
+ * exit 0 = everything reachable, 1 = at least one FAIL, 2 = UNKNOWN. WARNs never fail.
  * --provider selects which supervisor is about to run. The selected provider's
  * session/build is a FAIL; the other one is a WARN, so a ChatGPT run is not blocked
  * by a logged-out Claude tab (and vice versa).
+ *
+ * --strict-memory turns the low-memory advisory into a FAIL. The default is advisory:
+ * see MIN_FREE_MB below.
  */
 const fs = require('fs');
 // Shared with the MCP server and the QA reviewer, because this check used to
@@ -50,6 +53,7 @@ const provider = (() => {
     return i === -1 ? 'claude' : String(args[i + 1] || '').toLowerCase();
 })();
 const wantChatgpt = provider === 'chatgpt';
+const strictMemory = args.includes('--strict-memory');
 if (provider !== 'claude' && provider !== 'chatgpt') {
     console.error('--provider must be claude or chatgpt (got "' + provider + '")');
     process.exit(1);
@@ -60,14 +64,22 @@ const os = require('os');
 /**
  * Free memory, checked BEFORE anything that needs a socket.
  *
- * On the recorded incident this machine had ~734 MB free with 16.5 of 19 GB of
- * commit charge used, and the visible symptom was `getaddrinfo() thread failed
- * to start` — which reads as a dead service. Below this floor, socket and thread
- * creation start failing, so every check after it produces a misleading answer.
+ * THIS IS A COSMETIC, GOOD-TO-HAVE FLOOR — NOT A MEASURED HARD BOUNDARY.
+ *
+ * The number is deliberately conservative. Electron/Chromium can and does run below
+ * 1 GB free; the original incident that motivated the check (~734 MB free with a very
+ * high commit charge) was real, but the 1 GB line itself was never measured as the
+ * point where sockets or threads stop working. Treating it as FAIL made agents stop
+ * or loop on a machine that could still do the work, which is worse than the warning
+ * it was meant to provide.
+ *
+ * Default behavior is therefore WARN: visible in the report, never a veto. Pass
+ * --strict-memory when a hard bound is genuinely required (a CI boot check, a
+ * deliberately constrained benchmark), and it becomes FAIL again.
  */
 const MIN_FREE_MB = 1024;
 
-function memoryCheck() {
+function memoryCheck(strict = false) {
     const freeMb = Math.round(os.freemem() / (1024 * 1024));
     const totalMb = Math.round(os.totalmem() / (1024 * 1024));
     if (!Number.isFinite(freeMb) || totalMb === 0) {
@@ -75,10 +87,12 @@ function memoryCheck() {
     }
     if (freeMb < MIN_FREE_MB) {
         return {
-            status: 'FAIL',
-            detail: freeMb + ' MB free of ' + totalMb + ' MB — under the ' + MIN_FREE_MB +
-                ' MB floor. Sockets and threads start failing here and it looks exactly ' +
-                'like a dead service. Close something before trusting any check below.'
+            status: strict ? 'FAIL' : 'WARN',
+            detail: freeMb + ' MB free of ' + totalMb + ' MB — below the ' + MIN_FREE_MB +
+                ' MB advisory floor. This is cosmetic/good-to-have, not a strict boundary: ' +
+                'Chromium can run below it and the run is allowed to continue. Close ' +
+                'something if you can, but do NOT treat this as a blocker.' +
+                (strict ? ' --strict-memory requested, so this is a FAIL.' : '')
         };
     }
     return { status: 'PASS', detail: freeMb + ' MB free of ' + totalMb + ' MB' };
@@ -190,7 +204,7 @@ function newestMtime(files) {
     // have nothing to do with what those checks are about, and the last time that
     // happened the conclusion was "restart Proxima" about an app that was fine.
     {
-        const m = memoryCheck();
+        const m = memoryCheck(strictMemory);
         record('free memory', m.status, m.detail);
     }
 

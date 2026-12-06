@@ -51,7 +51,13 @@ chatgpt.com picker sends for "GPT-6.2 / Extra High" (captured 2026-12-06). It is
 
 The preflight treats the selected provider's session and engine build as **FAIL** and the
 other provider's as **WARN**, so a ChatGPT run is not blocked by a logged-out Claude tab
-(and vice versa).
+(and vice versa). The free-memory line is advisory by default; it is a good-to-have
+warning, not a strict boundary. If RAM is tight, unload the tabs you are not using:
+
+```powershell
+.\proxima-providers.ps1 lean chatgpt
+.\proxima-providers.ps1 list
+```
 
 ---
 

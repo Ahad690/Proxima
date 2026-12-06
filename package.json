@@ -27,6 +27,8 @@
         "review:local": "node cli/proxima-review.cjs",
         "claude:models": "node scripts/claude-models.cjs",
         "models": "node scripts/models.cjs",
+        "providers": "node cli/proxima-providers.cjs",
+        "lean": "node cli/proxima-providers.cjs lean",
         "repair:local": "node scripts/proxima-repair.cjs",
         "loop:local": "node scripts/proxima-loop.cjs",
         "loop:local:push": "node scripts/proxima-loop.cjs --push",

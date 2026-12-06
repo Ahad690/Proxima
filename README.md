@@ -368,6 +368,27 @@ command on one line — `\` is not a continuation character in cmd or PowerShell
 [docs/PROXIMA_CHATGPT_ORCHESTRATION.md](docs/PROXIMA_CHATGPT_ORCHESTRATION.md) for the
 message contract, attachment rules, state-file behaviour, and troubleshooting.
 
+### Memory: load only what you need
+
+Each provider tab is a full Chromium renderer running that vendor app. Auth lives in the
+persistent session partition, not the renderer, so unloading a provider frees its memory
+**without logging out**; the next message reloads it automatically.
+
+```powershell
+.\proxima-providers.ps1 list
+.\proxima-providers.ps1 lean chatgpt     # unload every loaded provider except chatgpt
+.\proxima-providers.ps1 unload claude qwen
+.\proxima-providers.ps1 load claude
+```
+
+The npm equivalents are `npm run providers -- list` and `npm run lean -- chatgpt`.
+`lean` with no provider unloads every loaded provider. `--json` prints a machine-readable
+object for scripts and agents.
+
+The orchestration preflight's free-memory line is **advisory** by default: it is a
+good-to-have warning, not a strict boundary, so a low number does not block a run. Pass
+`--strict-memory` if you genuinely want it to fail.
+
 ### Model configuration
 
 All provider chains live in `models.json`:
@@ -375,13 +396,13 @@ All provider chains live in `models.json`:
 ```json
 {
   "claude": { "effort": "high", "models": ["claude-mythos-5-2", "claude-opus-5-5"] },
-  "chatgpt": { "effort": "max", "models": ["gpt-6-thinking", "gpt-5-6-thinking"] },
+  "chatgpt": { "effort": "max", "models": ["gpt-6-2-thinking", "gpt-6-pro", "gpt-5-6-thinking"] },
   "qwen": { "models": ["qwen3.8-max", "qwen3.7-max"] }
 }
 ```
 
 Within a family, the highest `major.minor` is tried first, so adding
-`gpt-6.2-thinking` to the list upgrades ChatGPT without a code change. For Claude, the
+`gpt-6-2-thinking` to the list upgrades ChatGPT without a code change. For Claude, the
 Settings page chooses the primary and fallback directly; with **Auto**, the first family
 in `models.json` is the default. The last model that answered is remembered as the
 fallback. Claude advances on

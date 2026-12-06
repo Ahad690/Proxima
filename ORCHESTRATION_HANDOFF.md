@@ -23,6 +23,17 @@ Exit 0 = ready. Exit 1 = at least one FAIL; do not start an unattended run. Add 
 for machine-readable output. `--provider` makes the selected supervisor's session and
 engine build a FAIL and the other provider's a WARN.
 
+If memory is tight, unload the tabs you are not using instead of treating the free-memory
+line as a hard stop:
+
+```bash
+node cli/proxima-providers.cjs lean chatgpt   # keep only chatgpt loaded
+node cli/proxima-providers.cjs list           # loaded providers + memory breakdown
+```
+
+The free-memory line is **advisory** (good-to-have) by default. It is not a strict
+boundary and does not block a run. `--strict-memory` restores the old FAIL behavior.
+
 It checks twelve things: the Proxima IPC socket, whether the running process is older
 than the source on disk, the Claude session and engine build, the Qwen engine, Qwen's
 anti-bot signing and CAPTCHA state, the MCP tool surface, ffmpeg/ffprobe, the `ws`
