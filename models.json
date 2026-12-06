@@ -8,11 +8,11 @@
     ]
   },
   "chatgpt": {
-    "effort": "max",
+    "effort": "ultra",
     "autoLatest": false,
     "models": [
-      "gpt-6-2-thinking",
       "gpt-6-pro",
+      "gpt-6-2-thinking",
       "gpt-5-6-thinking"
     ]
   },

@@ -31,10 +31,11 @@ node tools/orchestrate/supervisor.cjs --provider chatgpt `
   --message-file turn2.txt --state .\supervisor-state.json
 ```
 
-The default supervisor model is **GPT-6.2 on the Extra High thinking lane**:
-`gpt-6-2-thinking` with `thinking_effort: "max"`. That is the exact pair the live
-chatgpt.com picker sends for "GPT-6.2 / Extra High" (captured 2026-12-06). It is set in
-`models.json`; the engine uses it when the caller does not name a model.
+The default supervisor model is **GPT-6 Pro on the Ultra thinking lane**:
+`gpt-6-pro` with `thinking_effort: "ultra"`. Pro is the guaranteed Astra lane;
+`gpt-6-2-thinking` can serve Sol on some surfaces. If the account rejects `ultra`, the
+engine retries the prepare call with `max` rather than failing the turn. The pair is set
+in `models.json`; the engine uses it when the caller does not name a model.
 
 ---
 
@@ -140,14 +141,14 @@ reply. A failed turn never overwrites the remembered id.
 
 ```json
 "chatgpt": {
-  "effort": "max",
+  "effort": "ultra",
   "autoLatest": false,
-  "models": ["gpt-6-2-thinking", "gpt-6-pro", "gpt-5-6-thinking"]
+  "models": ["gpt-6-pro", "gpt-6-2-thinking", "gpt-5-6-thinking"]
 }
 ```
 
-The chain is tried in order. `gpt-6-2-thinking` is the GPT-6.2 thinking lane and is the
-default. `gpt-6-pro` is the picker's "6 Pro" alias. `gpt-5-6-thinking` is the last
+The chain is tried in order. `gpt-6-pro` is the guaranteed Astra lane and the default.
+`gpt-6-2-thinking` is the GPT-6.2 thinking-lane fallback. `gpt-5-6-thinking` is the last
 known-good fallback and leaves on 2026-12-23.
 
 This order is the order in `models.json`; it is not re-sorted by family or version. A
@@ -163,20 +164,22 @@ turned into a silent downgrade or a DOM send.
 Explicit call arguments win over the chain:
 
 ```powershell
+node $S --provider chatgpt --message-file turn.txt --model gpt-6-pro --effort ultra
 node $S --provider chatgpt --message-file turn.txt --model gpt-6-2-thinking --effort max
 node $S --provider chatgpt --message-file turn.txt --effort extra_high   # alias for max
 node $S --provider chatgpt --message-file turn.txt --no-tag
 ```
 
-The wire effort values are `min`, `standard`, `extended`, `max`. The UI labels are
-Instant, Light/Standard, Extended, and Extra High. `pro` and `extra_high` are accepted
-aliases for `max`; the engine logs a warning for an effort it has never observed.
+The wire effort values are `min`, `standard`, `extended`, `max`, and `ultra`. The UI
+labels are Instant, Light/Standard, Extended, Extra High, and Ultra. `pro` and
+`extra_high` are accepted aliases for `max`; `ultra` is the GPT-6 Pro top lane. The
+engine logs a warning for an effort it has never observed.
 
-**Do not substitute `gpt-6.2-astra-wm` for `gpt-6-2-thinking`.** The `/backend-api/models`
-response lists both, but the picker sends `gpt-6-2-thinking` and the old endpoint silently
-downgrades the `-wm` slugs to the 5.6 instant lane. The engine uses the new
+**Do not substitute `gpt-6.2-astra-wm` for `gpt-6-pro`.** The `/backend-api/models`
+response lists the `-wm` slugs, but the picker does not send them and the old endpoint
+silently downgrades them to the 5.6 instant lane. The engine uses the new
 `/backend-api/f/conversation` + `/f/conversation/prepare` flow, which is what makes the
-GPT-6.2 lane actually serve.
+GPT-6 Pro / Astra lane actually serve.
 
 ---
 
@@ -274,7 +277,7 @@ has actually read the repository.
 | `ChatGPT API error (403)` | The sentinel/conduit token was rejected. Restart Proxima so the current engine is injected, and confirm the ChatGPT tab is logged in. |
 | `ChatGPT conversation load failed (404)` | The id is wrong, the thread was deleted, or it was a temporary chat. Start a new thread with `--new`. |
 | `--f/conversation unavailable` in the log | The account/deployment rejected the new endpoint. For `gpt-6-*` the engine refuses the legacy downgrade: the chain moves to a model the legacy lane can serve, or the turn fails as model-unavailable. |
-| The model is not `gpt-6-2-thinking` | Pass `--model gpt-6-2-thinking` explicitly, or check `models.json` and the provider's model chain. |
+| The model is not `gpt-6-pro` | Pass `--model gpt-6-pro` explicitly, or check `models.json` and the provider's model chain. |
 | `MCP server exited` | Run `node src/mcp-server-v3.js` by hand to see the error; then `node tools/orchestrate/preflight.cjs --provider chatgpt`. |
 
 ---
@@ -306,7 +309,7 @@ Orchestration:
   node C:\Users\subha\Documents\PROJECTS\Proxima\tools\orchestrate\supervisor.cjs --provider chatgpt --message-file <TURN_FILE> --new --state <STATE_FILE>
 - Later turns:
   node C:\Users\subha\Documents\PROJECTS\Proxima\tools\orchestrate\supervisor.cjs --provider chatgpt --message-file <TURN_FILE> --state <STATE_FILE> --attach <EVIDENCE>
-- The default supervisor model is gpt-6-2-thinking at effort max. Override only
+- The default supervisor model is gpt-6-pro at effort ultra. Override only
   when there is a reason.
 
 Evidence:

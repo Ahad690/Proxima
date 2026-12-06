@@ -101,12 +101,14 @@
     }
 
     // ─── Default model and effort ───────────────────
-    // Captured from the live chatgpt.com picker on 2026-12-06. The picker exposes
-    // "Latest", "GPT-6.2", "GPT-6" and "GPT-5.6". Selecting GPT-6.2 and moving the
-    // Power slider to "Extra High" (4 of 4) sends exactly:
+    // Captured from the live chatgpt.com picker. GPT-6 Pro on the Ultra lane sends:
     //
-    //   model: 'gpt-6-2-thinking'
-    //   thinking_effort: 'max'
+    //   model: 'gpt-6-pro'
+    //   thinking_effort: 'ultra'
+    //
+    // Pro is the guaranteed Astra lane. GPT-6.2 (gpt-6-2-thinking at 'max') can serve
+    // Sol on some surfaces, which is why Pro is first. If the account rejects 'ultra',
+    // _prepareConversation retries with 'max' rather than failing the turn.
     //
     // The request goes to /backend-api/f/conversation after a
     // /backend-api/f/conversation/prepare call whose conduit_token rides back as
@@ -117,9 +119,9 @@
     //
     // /backend-api/models still lists -wm slugs (gpt-6.2-astra-wm and friends), but the
     // real picker does not send them. Do not substitute a slug that looks more "Astra":
-    // the wire value above is what the UI sends and what the server actually serves.
-    var DEFAULT_MODEL = 'gpt-6-2-thinking';
-    var DEFAULT_EFFORT = 'max';
+    // gpt-6-pro is the slug the UI serves for that lane.
+    var DEFAULT_MODEL = 'gpt-6-pro';
+    var DEFAULT_EFFORT = 'ultra';
     // Engine failures that must not fall through to DOM typing or a silently
     // downgraded endpoint. provider-api.cjs records the prefix so main-v2 can throw.
     var TERMINAL = 'TERMINAL:';
@@ -127,10 +129,9 @@
         return /^gpt-6(?:[.\-]|$)/i.test(String(model || ''));
     };
 
-    // Efforts seen on the wire: 'min'/'standard'/'extended'/'max' are the four stops
-    // the GPT-6.2 power slider sends; 'max' is the top ("Extra High"). Not a closed
-    // list — it is what has been observed.
-    var EFFORTS_SEEN = ['min', 'standard', 'extended', 'max'];
+    // Efforts seen on the wire. 'ultra' is the GPT-6 Pro top lane; 'max' is the
+    // GPT-6.2 "Extra High" lane. Not a closed list - it is what has been observed.
+    var EFFORTS_SEEN = ['min', 'standard', 'extended', 'max', 'ultra'];
 
     // ─── State ───────────────────────────────────────
     var _conversationId = null;
@@ -642,14 +643,17 @@
         if (effort) body.thinking_effort = effort;
         var headers = { 'Content-Type': 'application/json', 'Authorization': 'Bearer ' + token };
         if (_accountId) headers['ChatGPT-Account-Id'] = _accountId;
-        var res;
-        try {
-            res = await fetch('/backend-api/f/conversation/prepare', {
+        async function postPrepare() {
+            return await fetch('/backend-api/f/conversation/prepare', {
                 method: 'POST',
                 credentials: 'include',
                 headers: headers,
                 body: JSON.stringify(body)
             });
+        }
+        var res;
+        try {
+            res = await postPrepare();
         } catch (e) {
             // A missing conduit token is what causes the legacy endpoint to serve a
             // different model. For gpt-6 that downgrade must be visible, not silent.
@@ -658,6 +662,21 @@
                     String(e && e.message || e));
             }
             return null;
+        }
+        // 'ultra' is the GPT-6 Pro lane. If this account/surface has not enabled it,
+        // fall back to the highest known universal effort rather than failing the turn.
+        if (!res.ok && effort === 'ultra' && res.status === 400) {
+            console.warn('[Proxima ChatGPT] thinking_effort "ultra" rejected; retrying with "max"');
+            body.thinking_effort = 'max';
+            try {
+                res = await postPrepare();
+            } catch (e) {
+                if (_isGpt6Model(model)) {
+                    throw new Error(TERMINAL + ' ChatGPT prepare retry failed: ' +
+                        String(e && e.message || e));
+                }
+                return null;
+            }
         }
         if (res.ok) {
             var j = await res.json().catch(function () { return null; });

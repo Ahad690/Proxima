@@ -113,8 +113,9 @@ node $S --tool providers --arg action=status
 node $S --tool providers --arg action=lean --arg keep=chatgpt
 ```
 
-The ChatGPT supervisor defaults to `gpt-6-2-thinking` at `thinking_effort: "max"` —
-the picker's GPT-6.2 / Extra High lane. Pass `--model` / `--effort` to override it.
+The ChatGPT supervisor defaults to `gpt-6-pro` at `thinking_effort: "ultra"` -
+the guaranteed Astra lane. `gpt-6-2-thinking` is the fallback; the engine retries `max`
+if the account rejects `ultra`. Pass `--model` / `--effort` to override it.
 The chain is consumed in `models.json` order; a runtime "last working" model is appended,
 not sorted into the middle. A single state file keeps `providers.claude` and
 `providers.chatgpt` apart, and a state write re-reads the file and merges the current

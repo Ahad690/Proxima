@@ -538,19 +538,19 @@ function testChatGptOrchestration() {
     const preflight = read('tools/orchestrate/preflight.cjs');
     const models = JSON.parse(read('models.json'));
 
-    if (!engine.includes("DEFAULT_MODEL = 'gpt-6-2-thinking'")) {
-        throw new Error('ChatGPT default model is not gpt-6-2-thinking');
+    if (!engine.includes("DEFAULT_MODEL = 'gpt-6-pro'")) {
+        throw new Error('ChatGPT default model is not gpt-6-pro');
     }
     if (!models.chatgpt || !Array.isArray(models.chatgpt.models) ||
-        models.chatgpt.models[0] !== 'gpt-6-2-thinking') {
-        throw new Error('models.json does not put gpt-6-2-thinking first for ChatGPT');
+        models.chatgpt.models[0] !== 'gpt-6-pro') {
+        throw new Error('models.json does not put gpt-6-pro first for ChatGPT');
     }
-    if (models.chatgpt.effort !== 'max') {
-        throw new Error('ChatGPT default effort is not max');
+    if (models.chatgpt.effort !== 'ultra') {
+        throw new Error('ChatGPT default effort is not ultra');
     }
-    const expectedChatGptChain = ['gpt-6-2-thinking', 'gpt-6-pro', 'gpt-5-6-thinking'];
+    const expectedChatGptChain = ['gpt-6-pro', 'gpt-6-2-thinking', 'gpt-5-6-thinking'];
     if (JSON.stringify(models.chatgpt.models) !== JSON.stringify(expectedChatGptChain)) {
-        throw new Error('models.json ChatGPT chain is not gpt-6.2 -> 6 Pro -> 5.6');
+        throw new Error('models.json ChatGPT chain is not 6 Pro -> 6.2 -> 5.6');
     }
     if (!engine.includes('/backend-api/f/conversation/prepare') ||
         !engine.includes('/backend-api/f/conversation')) {

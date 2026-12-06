@@ -361,8 +361,9 @@ node tools/orchestrate/supervisor.cjs --provider chatgpt \
   --state ./supervisor-state.json
 ```
 
-The ChatGPT supervisor defaults to `gpt-6-2-thinking` at `thinking_effort: "max"` —
-the live picker's **GPT-6.2 / Extra High** lane. Claude keeps its `models.json` chain.
+The ChatGPT supervisor defaults to `gpt-6-pro` at `thinking_effort: "ultra"` —
+the GPT-6 Pro / guaranteed Astra lane. `gpt-6-2-thinking` is the fallback; the engine
+retries `max` if the account rejects `ultra`. Claude keeps its `models.json` chain.
 
 Proxima must be running and logged in to the selected provider. On Windows, keep each
 command on one line — `\` is not a continuation character in cmd or PowerShell. See
@@ -398,16 +399,17 @@ All provider chains live in `models.json`:
 ```json
 {
   "claude": { "effort": "high", "models": ["claude-mythos-5-2", "claude-opus-5-5"] },
-  "chatgpt": { "effort": "max", "models": ["gpt-6-2-thinking", "gpt-6-pro", "gpt-5-6-thinking"] },
+  "chatgpt": { "effort": "ultra", "models": ["gpt-6-pro", "gpt-6-2-thinking", "gpt-5-6-thinking"] },
   "qwen": { "models": ["qwen3.8-max", "qwen3.7-max"] }
 }
 ```
 
-Within a family, the highest `major.minor` is tried first, so adding
-`gpt-6-2-thinking` to the list upgrades ChatGPT without a code change. For Claude, the
-Settings page chooses the primary and fallback directly; with **Auto**, the first family
-in `models.json` is the default. The last model that answered is remembered as the
-fallback. Claude advances on
+The order in `models.json` is the fallback order; it is not re-sorted by family or
+version. GPT-6 Pro is first because it is the guaranteed Astra lane: `gpt-6-2-thinking`
+can serve Sol on some surfaces. A runtime "last working" model is appended after the
+configured candidates. For Claude, the Settings page chooses the primary and fallback
+directly; with **Auto**, the first family in `models.json` is the default. The last model
+that answered is remembered as the fallback. Claude advances on
 `403 permission_error/model_not_available`; ChatGPT and Qwen advance on a
 model-unavailable error from their engines. An explicit `model` / `--model` disables the
 chain. Gemini and Perplexity are unchanged: their engines do not take a versioned model

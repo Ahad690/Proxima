@@ -11,7 +11,7 @@
  *   /backend-api/f/conversation              -> SSE reply + conversation_id
  *
  * It also checks the two properties the supervisor depends on: the default is
- * gpt-6-2-thinking at max, and a pinned conversation is loaded and chained from its
+ * gpt-6-pro at ultra, and a pinned conversation is loaded and chained from its
  * current leaf rather than from a random parent.
  */
 
@@ -68,6 +68,9 @@ function makeEngine(options = {}) {
         if (u === '/backend-api/f/conversation/prepare') {
             if (options.prepareStatus) return json({ error: 'no' }, options.prepareStatus);
             if (options.prepareFails) return json({ error: 'no' }, 500);
+            if (options.ultraRejected && body && body.thinking_effort === 'ultra') {
+                return json({ error: 'unknown thinking_effort' }, 400);
+            }
             return json({ status: 'ok', conduit_token: 'conduit-token' });
         }
         if (u === '/backend-api/f/conversation') {
@@ -183,7 +186,7 @@ function makeEngine(options = {}) {
     return { api: sandbox.window.__proximaChatGPT, calls };
 }
 
-test('default send uses gpt-6-2-thinking at max through the conduit flow', async () => {
+test('default send uses gpt-6-pro at ultra through the conduit flow', async () => {
     const { api, calls } = makeEngine();
     const reply = await api.send('Reply with PONG only.', {});
 
@@ -192,17 +195,28 @@ test('default send uses gpt-6-2-thinking at max through the conduit flow', async
 
     const prepare = calls.find((c) => c.url === '/backend-api/f/conversation/prepare');
     assert.ok(prepare, 'prepare call missing');
-    assert.equal(prepare.body.model, 'gpt-6-2-thinking');
-    assert.equal(prepare.body.thinking_effort, 'max');
+    assert.equal(prepare.body.model, 'gpt-6-pro');
+    assert.equal(prepare.body.thinking_effort, 'ultra');
     assert.equal(prepare.body.parent_message_id, 'client-created-root');
 
     const send = calls.find((c) => c.url === '/backend-api/f/conversation');
     assert.ok(send, 'new endpoint missing');
     assert.equal(send.headers['x-conduit-token'], 'conduit-token');
-    assert.equal(send.body.model, 'gpt-6-2-thinking');
-    assert.equal(send.body.thinking_effort, 'max');
+    assert.equal(send.body.model, 'gpt-6-pro');
+    assert.equal(send.body.thinking_effort, 'ultra');
     assert.equal(send.body.parent_message_id, 'client-created-root');
     assert.equal(send.body.messages[0].content.parts[0], 'Reply with PONG only.');
+});
+
+test('an account that rejects ultra falls back to max instead of failing', async () => {
+    const { api, calls } = makeEngine({ ultraRejected: true, reply: 'FALLBACK' });
+    const reply = await api.send('ultra turn', {});
+    assert.equal(reply, 'FALLBACK');
+
+    const prepares = calls.filter((c) => c.url === '/backend-api/f/conversation/prepare');
+    assert.ok(prepares.length >= 2, 'expected an ultra attempt and a max retry');
+    assert.equal(prepares[0].body.thinking_effort, 'ultra');
+    assert.equal(prepares[prepares.length - 1].body.thinking_effort, 'max');
 });
 
 test('delta-encoded stream yields the final answer, not the reasoning patches', async () => {

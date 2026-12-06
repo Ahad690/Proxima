@@ -115,10 +115,10 @@ function testProviderChains() {
     // The exact production chain must survive cross-family ordering: 6 Pro is a
     // separate family from the thinking models, and belongs between 6.2 and 5.6.
     const prod = makeRegistry({
-        chatgpt: { models: ['gpt-6-2-thinking', 'gpt-6-pro', 'gpt-5-6-thinking'] }
+        chatgpt: { models: ['gpt-6-pro', 'gpt-6-2-thinking', 'gpt-5-6-thinking'] }
     }).registry;
     assert.deepStrictEqual(prod.getChain('chatgpt'),
-        ['gpt-6-2-thinking', 'gpt-6-pro', 'gpt-5-6-thinking'],
+        ['gpt-6-pro', 'gpt-6-2-thinking', 'gpt-5-6-thinking'],
         'production ChatGPT chain must not be re-sorted by family');
 
     // Claude's chain comes from the Anthropic resolver (API latest + config); the

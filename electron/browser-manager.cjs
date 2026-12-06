@@ -561,12 +561,16 @@ class BrowserManager {
     attachView(view, bounds) {
         if (!view || !this.mainWindow || this.mainWindow.isDestroyed()) return false;
         try {
+            // Only position a view when it is being attached for the first time.
+            // Re-setting bounds here moved an already-visible provider off-screen on
+            // every initProvider/ensureProvider call, which blanked the app's content
+            // area while the provider itself kept running.
             if (this.mainWindow.getBrowserViews().indexOf(view) === -1) {
                 this.mainWindow.addBrowserView(view);
+                // Parked off-screen: a BrowserView must belong to a window to run, and
+                // the app positions views itself when one is shown.
+                view.setBounds(bounds || { x: -20000, y: 0, width: 1200, height: 800 });
             }
-            // Parked off-screen: a BrowserView must belong to a window to run, and
-            // the app positions views itself when one is shown.
-            view.setBounds(bounds || { x: -20000, y: 0, width: 1200, height: 800 });
             return true;
         } catch (e) {
             return false;
