@@ -13,9 +13,9 @@
  * the id, which is why claude-opus-5-5 and claude-sonnet-6-0 stay in their own
  * chains. This also covers dates and the old claude-3-7-sonnet-* naming.
  *
- * models.json holds an ordered candidate list per provider. The registry sorts
- * each family by version, then keeps the last model that actually answered as a
- * fallback, so a new id can be tried without losing the last known-good one.
+ * models.json holds an ordered candidate list per provider. getChain() preserves that
+ * order exactly; runtime-discovered "last working" models are appended after it. The
+ * version sort is used for auto-discovered lists, where the input order has no meaning.
  */
 const fs = require('fs');
 const path = require('path');
@@ -214,13 +214,21 @@ function createRegistry(opts) {
 
     function getChain(provider) {
         const p = getProvider(provider);
-        const models = p.models.slice();
+        // models.json is an ORDERED fallback chain, not a set of candidates to
+        // re-sort. Sorting it grouped families first, so an explicit
+        // [gpt-6-2-thinking, gpt-6-pro, gpt-5-6-thinking] became
+        // [gpt-6-2-thinking, gpt-5-6-thinking, gpt-6-pro]. Preserve the operator's
+        // order and append only the remembered fallbacks at the end.
+        const models = [];
+        for (const id of p.models) {
+            if (models.indexOf(id) === -1) models.push(id);
+        }
         const remembered = state[provider] || {};
         for (const family of Object.keys(remembered)) {
             const id = remembered[family];
             if (id && models.indexOf(id) === -1) models.push(id);
         }
-        return sortModels(models);
+        return models;
     }
 
     /** Merge the last-working fallbacks into a chain produced by another resolver. */

@@ -490,7 +490,14 @@ class AIProvider {
         const responsePromise = this._queue.then(async () => {
             console.error(`[${this.name}] Processing request (${position} of ${this._queueLength})...`);
             const response = await this._doChat(message, options);
-            this.cache.set(message, { response, time: Date.now() });
+            // Only WRITE the cache when this call was allowed to read it. The key is the
+            // prompt text alone, which is not enough for a stateful or context-sensitive
+            // request: caching an answer produced from a private attachment (or from a
+            // different pinned thread, model or effort) under the bare prompt lets a later
+            // unrelated call read it back. Suppressing only the lookup left that hole open.
+            if (useCache) {
+                this.cache.set(message, { response, time: Date.now() });
+            }
             this._queueLength--;
             return response;
         }).catch((err) => {
@@ -1291,6 +1298,15 @@ server.tool(
     async ({ message, files, attachments, conversation_id, new_chat, model, effort, tag }) => {
         const disabled = checkDisabled('chatgpt');
         if (disabled) return disabled;
+        if (new_chat && conversation_id) {
+            // The engine would execute newConversation() and then setConversation(), so the
+            // explicit id silently wins. Reject the contradictory request instead of
+            // picking a precedence the caller did not ask for.
+            return toolError(new Error(
+                'ask_chatgpt: new_chat and conversation_id are mutually exclusive. ' +
+                'Omit new_chat to resume the given thread, or omit conversation_id to start a fresh one.'
+            ));
+        }
         try {
             let fullMessage = buildMessageWithFiles(message, files);
             if (tag !== false && fullMessage.indexOf('[PROXIMA]') !== 0) {

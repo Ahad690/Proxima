@@ -45,3 +45,6 @@ review/
 reviews/
 status.json
 loop.log
+
+# Supervisor thread state (conversation ids/metadata; local only)
+tools/orchestrate/supervisor-state.json

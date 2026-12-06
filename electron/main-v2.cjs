@@ -2,7 +2,7 @@
 
 // electronNet, not net: Node's net is already required below for the IPC server.
 // Electron's net is needed because it can carry a BrowserView session's cookies.
-const { app, BrowserWindow, ipcMain, shell, session, clipboard, net: electronNet } = require('electron');
+const { app, BrowserWindow, ipcMain, shell, session, clipboard, net: electronNet, safeStorage } = require('electron');
 const path = require('path');
 const fs = require('fs');
 const net = require('net');
@@ -321,6 +321,30 @@ const cookieBackupDir = path.join(userDataPath, 'cookie-backups');
 const VOLATILE_COOKIE_RE = /^(?:__cf_bm|__cflb|cf_clearance|_cfuvid|__oailb|_dd_s)/i;
 const isVolatileCookie = (name) => VOLATILE_COOKIE_RE.test(String(name || ''));
 
+// Domains a provider's own login flow actually uses. Cookie import is destructive (it
+// replaces the partition's jar), so a mixed export must not be able to write cookies
+// for unrelated sites into the provider's partition - and must not clear them either.
+const PROVIDER_COOKIE_DOMAINS = {
+    perplexity: ['perplexity.ai'],
+    chatgpt: ['openai.com', 'chatgpt.com', 'oaistatic.com', 'oaiusercontent.com'],
+    claude: ['claude.ai', 'anthropic.com'],
+    gemini: ['google.com', 'googleusercontent.com', 'gstatic.com'],
+    qwen: ['qwen.ai', 'aliyun.com', 'aliyuncs.com', 'alibaba.com', 'taobao.com']
+};
+
+function providerAllowsCookieDomain(provider, domain) {
+    const allowed = PROVIDER_COOKIE_DOMAINS[provider] || [];
+    const d = String(domain || '').replace(/^\./, '').toLowerCase();
+    if (!d) return false;
+    return allowed.some((suffix) =>
+        d === suffix || d.slice(-(suffix.length + 1)) === '.' + suffix);
+}
+
+function cookieUrl(cookie) {
+    const domain = String(cookie.domain || '').replace(/^\./, '');
+    return `http${cookie.secure !== false ? 's' : ''}://${domain}${cookie.path || '/'}`;
+}
+
 async function clearVolatileCookies(ses) {
     try {
         const existing = await ses.cookies.get({});
@@ -337,6 +361,52 @@ async function clearVolatileCookies(ses) {
     } catch (e) {
         console.error('[Cookie] clearVolatileCookies failed:', e.message);
     }
+}
+
+function cookieBackupPath(provider) {
+    return path.join(cookieBackupDir, `${provider}.json`);
+}
+
+/**
+ * Cookie backups hold session credentials. Store them encrypted when the OS keychain is
+ * available; fall back to the legacy plaintext shape only when it is not, so an install
+ * without a keyring still works. Existing plaintext backups are still readable.
+ */
+function writeCookieBackup(provider, backup) {
+    const backupPath = cookieBackupPath(provider);
+    const json = JSON.stringify(backup, null, 2);
+    try {
+        if (safeStorage && safeStorage.isEncryptionAvailable()) {
+            const sealed = safeStorage.encryptString(json).toString('base64');
+            fs.writeFileSync(backupPath, JSON.stringify({
+                version: 2,
+                encrypted: true,
+                data: sealed
+            }, null, 2));
+            return;
+        }
+    } catch (e) {
+        // A keychain that is present but unusable must not lose the backup entirely.
+        console.error(`[Cookie Backup] encryption unavailable for ${provider}:`, e.message);
+    }
+    fs.writeFileSync(backupPath, json);
+}
+
+function readCookieBackup(provider) {
+    const backupPath = cookieBackupPath(provider);
+    if (!fs.existsSync(backupPath)) return null;
+    const parsed = JSON.parse(fs.readFileSync(backupPath, 'utf8'));
+    if (parsed && parsed.encrypted && parsed.data) {
+        try {
+            return JSON.parse(safeStorage.decryptString(Buffer.from(parsed.data, 'base64')));
+        } catch (e) {
+            // Do not delete the file: the OS key may be recoverable, and a plaintext
+            // fallback would be worse. Restoration simply does not happen this run.
+            console.error(`[Cookie Restore] could not decrypt ${provider} backup:`, e.message);
+            return null;
+        }
+    }
+    return parsed;
 }
 
 async function backupCookies(provider, ses) {
@@ -362,13 +432,12 @@ async function backupCookies(provider, ses) {
                 secure: c.secure,
                 httpOnly: c.httpOnly,
                 sameSite: c.sameSite || 'no_restriction',
-                // Use 1 year expiry for session cookies — prevents premature logout
+                // Use 1 year expiry for session cookies - prevents premature logout
                 expirationDate: c.expirationDate || (Math.floor(Date.now() / 1000) + 365 * 24 * 60 * 60)
             }))
         };
 
-        const backupPath = path.join(cookieBackupDir, `${provider}.json`);
-        fs.writeFileSync(backupPath, JSON.stringify(backup, null, 2));
+        writeCookieBackup(provider, backup);
 
     } catch (e) {
         console.error(`[Cookie Backup] Error backing up ${provider}:`, e.message);
@@ -377,17 +446,13 @@ async function backupCookies(provider, ses) {
 
 async function restoreCookies(provider, ses) {
     try {
-        // Drop replayed Cloudflare/Datadog cookies before deciding whether the session
-        // has a real auth cookie. Otherwise __cf_bm alone made ChatGPT/Claude look
-        // logged in and the real session token was never restored.
-        await clearVolatileCookies(ses);
-
-        const backupPath = path.join(cookieBackupDir, `${provider}.json`);
+        const backupPath = cookieBackupPath(provider);
         if (!fs.existsSync(backupPath)) {
             return false;
         }
 
-        const backup = JSON.parse(fs.readFileSync(backupPath, 'utf8'));
+        const backup = readCookieBackup(provider);
+        if (!backup) return false;
         // Older backups may still contain volatile cookies; drop them on read too.
         backup.cookies = (backup.cookies || []).filter(c => !isVolatileCookie(c.name));
 
@@ -425,6 +490,11 @@ async function restoreCookies(provider, ses) {
         }
 
         // Restore cookies with refreshed expiration (1 year)
+        // Drop replayed Cloudflare/Datadog cookies only when we are actually about to
+        // restore. A working session must keep its live Cloudflare jar: clearing it on
+        // every startup/tab show is what forces a fresh challenge. __cf_bm is not in the
+        // auth list, so the auth check above no longer needs this to run first.
+        await clearVolatileCookies(ses);
         const oneYearFromNow = Math.floor(Date.now() / 1000) + (365 * 24 * 60 * 60);
         let restored = 0;
 
@@ -458,7 +528,7 @@ async function restoreCookies(provider, ses) {
         // Refresh backup timestamp so it doesn't expire for active users
         if (restored > 0) {
             backup.timestamp = Date.now();
-            fs.writeFileSync(backupPath, JSON.stringify(backup, null, 2));
+            writeCookieBackup(provider, backup);
         }
 
         console.log(`[Cookie Restore] Restored ${restored}/${backup.cookies.length} cookies for ${provider}`);
@@ -553,8 +623,6 @@ function createWindow() {
                     } else {
                         view.setBounds(offScreenBounds);
                     }
-
-
                 }
 
                 // Setup auto-inject BEFORE the 1.5s wait. A cached page can finish
@@ -569,10 +637,14 @@ function createWindow() {
                 const wc = (view && view.webContents) || browserManager.getWebContents(provider);
                 if (wc) {
                     providerAPI.setupAutoInject(provider, wc);
-                    const ensure = () => providerAPI.ensureAPI(provider, wc).catch((e) => {
-                        console.error(`[ProviderAPI] immediate inject failed for ${provider}:`, e.message);
-                    });
-                    if (!wc.isLoading()) ensure();
+                    const ensure = () => {
+                        if (String(wc.getURL() || '').indexOf('chrome-error://') === 0) return;
+                        providerAPI.ensureAPI(provider, wc).catch((e) => {
+                            console.error(`[ProviderAPI] immediate inject failed for ${provider}:`, e.message);
+                        });
+                    };
+                    const pending = view && view._proximaLoadPending;
+                    if (!wc.isLoading() && !pending) ensure();
                     else wc.once('did-finish-load', ensure);
                 }
 
@@ -768,15 +840,25 @@ async function handleMCPRequest(request) {
             case 'ping':
                 return { success: true, message: 'pong' };
 
-            case 'getStatus':
+            case 'getStatus': {
+                // Enabled is a settings decision; initialized is only "a renderer exists".
+                // The MCP layer rejects a disabled provider even when its tab is still
+                // loaded, so preflight needs the same fact to avoid reporting readiness
+                // for a provider that every call will refuse.
+                const s = loadSettings();
+                const enabled = Object.entries(s.providers || {})
+                    .filter(([, c]) => c && c.enabled)
+                    .map(([n]) => n);
                 return {
                     success: true,
                     providers: browserManager.getInitializedProviders(),
+                    enabledProviders: enabled,
                     activeProvider: browserManager.activeProvider,
                     startedAt: PROCESS_STARTED_AT,
                     pid: process.pid,
                     fileReferenceEnabled
                 };
+            }
 
             // ─── Memory control ──────────────────────────
             // A provider is a full Chromium renderer running that vendor app.
@@ -824,9 +906,17 @@ async function handleMCPRequest(request) {
             case 'memory':
                 return { success: true, memory: processMemoryReport() };
 
-            case 'initProvider':
-                browserManager.createView(provider);
+            case 'initProvider': {
+                // createView only builds and navigates the view; it does not attach it.
+                // Attach here so a provider loaded through MCP is a real renderer, not a
+                // detached one that the next send finds and returns without fixing.
+                const view = browserManager.createView(provider);
+                if (!view) {
+                    return { success: false, provider, error: 'provider view could not be created' };
+                }
+                browserManager.attachView(view);
                 return { success: true, provider };
+            }
 
             case 'isLoggedIn':
                 const loggedIn = await browserManager.isLoggedIn(provider);
@@ -928,6 +1018,20 @@ async function handleMCPRequest(request) {
                     if (wantedCg.length) {
                         if (!fileReferenceEnabled) {
                             return { success: false, error: 'File reference is disabled. Enable it in Agent Hub settings.' };
+                        }
+                        // Uploads request library storage (store_in_library: true), so a
+                        // later 404 on the pinned conversation would leave the file behind
+                        // after the call already failed. Validate the thread first; this
+                        // is the same lookup send() performs, without pinning the engine.
+                        if (data.conversationId) {
+                            await browserManager.executeScript('chatgpt',
+                                '(async function(){' +
+                                '  if (!window.__proximaChatGPT || !window.__proximaChatGPT.conversationInfo) {' +
+                                '    throw new Error("ChatGPT engine is not injected");' +
+                                '  }' +
+                                '  return JSON.stringify(await window.__proximaChatGPT.conversationInfo(' +
+                                JSON.stringify(data.conversationId) + '));' +
+                                '})()');
                         }
                         sendOptions.attachments = await uploadAttachmentsToChatGPT(wantedCg);
                     }
@@ -1073,9 +1177,20 @@ async function handleMCPRequest(request) {
                     // message, and the signed URL it resolves to dies in under three
                     // minutes — so it is fetched here, immediately, never stored.
                     if (provider === 'chatgpt') {
-                        const cgConv = await browserManager.executeScript('chatgpt',
-                            'window.__proximaChatGPT && window.__proximaChatGPT.conversationId ? ' +
-                            'window.__proximaChatGPT.conversationId() : null').catch(() => null);
+                        // The engine id is authoritative only when this turn actually went
+                        // through the API. A DOM send typed into the visible thread, which
+                        // may not be the engine's _conversationId; reporting that stale id
+                        // would make the supervisor resume the wrong thread next turn.
+                        // For DOM, read the id from the URL the send actually used.
+                        const viaAPI = !!(result && result.viaAPI);
+                        const cgConv = viaAPI
+                            ? await browserManager.executeScript('chatgpt',
+                                'window.__proximaChatGPT && window.__proximaChatGPT.conversationId ? ' +
+                                'window.__proximaChatGPT.conversationId() : null').catch(() => null)
+                            : await browserManager.executeScript('chatgpt',
+                                '(function(){var p=String(location.pathname||"");' +
+                                'var i=p.indexOf("/c/");return i>=0?p.slice(i+3).split("/")[0]:null;})()')
+                                .catch(() => null);
                         const images = await saveChatGPTImages(cgConv).catch((e) => {
                             console.error('[ChatGPTMedia] save failed: ' + e.message);
                             return [];
@@ -1430,11 +1545,21 @@ async function sendMessageToProvider(provider, message, forceDOM = false, option
                 console.log(`[${provider}] Trying API-first approach...options: ${JSON.stringify(attemptOptions)}`);
                 apiResponse = await providerAPI.sendViaAPI(provider, webContents, message, attemptOptions);
 
+                // A terminal engine failure means the fallback would change the model or
+                // the thread. Stop here and surface the reason instead of typing into the
+                // page. See provider-api.cjs / the ChatGPT prepare path.
+                const attemptError = providerAPI.lastError(provider) || '';
+                if (!apiResponse && attemptError && providerAPI.isTerminalError(provider)) {
+                    throw new Error(attemptError.replace(/^TERMINAL:\s*/, ''));
+                }
+
                 if (apiResponse && apiResponse.length > 0) {
                     console.log(`[${provider}] ✔ API response captured (${apiResponse.length} chars)`);
                     if (chain) modelRegistry.rememberWorking(provider, model);
                     _apiResponseCache[provider] = apiResponse;
-                    return chain ? { response: apiResponse, model: model } : { response: apiResponse };
+                    return chain
+                        ? { response: apiResponse, model: model, viaAPI: true }
+                        : { response: apiResponse, viaAPI: true };
                 }
 
                 const lastError = providerAPI.lastError(provider) || '';
@@ -1454,9 +1579,21 @@ async function sendMessageToProvider(provider, message, forceDOM = false, option
             // In this case, be patient and let getResponseWithTyping capture the response
             // instead of re-sending via DOM (which can duplicate prompts).
             if (provider === 'chatgpt' && apiResponse === '') {
-                console.log(`[${provider}] API returned empty early — waiting via response capture (no DOM re-send)`);
+                if (options.conversationId || options.newChat) {
+                    // The DOM capture path reads whichever thread the tab currently shows.
+                    // setConversation() only loads the pinned thread through the API; it
+                    // does not navigate the view, so the DOM content can be another
+                    // conversation entirely. A missing answer is better than the wrong one.
+                    throw new Error(
+                        'ChatGPT returned an early empty body for a pinned conversation (' +
+                        (options.conversationId || 'new_chat') + '). Refusing to capture DOM ' +
+                        'content, which may belong to a different thread. The generation may ' +
+                        'still be running - re-check the conversation before resending.'
+                    );
+                }
+                console.log(`[${provider}] API returned empty early - waiting via response capture (no DOM re-send)`);
                 delete _apiResponseCache[provider];
-                return { response: '', apiPending: true };
+                return { response: '', apiPending: true, viaAPI: true };
             }
             console.log(`[${provider}] API returned empty — falling back to DOM`);
             delete _apiResponseCache[provider];
@@ -1492,8 +1629,13 @@ async function sendMessageToProvider(provider, message, forceDOM = false, option
     switch (provider) {
         case 'perplexity':
             return await sendToPerplexity(webContents, message, options);
-        case 'chatgpt':
-            return await sendToChatGPT(webContents, message);
+        case 'chatgpt': {
+            const domResult = await sendToChatGPT(webContents, message);
+            // Record which path produced this turn. The handler must not report the
+            // engine's previous API conversation id after a DOM send typed into
+            // whichever thread the tab was showing.
+            return Object.assign({}, domResult || {}, { viaAPI: false });
+        }
         case 'claude':
             return await sendToClaude(webContents, message);
         case 'gemini':
@@ -3329,7 +3471,9 @@ ipcMain.handle('init-provider', async (event, provider) => {
             }
         }
 
-        browserManager.createView(provider);
+        const view = browserManager.createView(provider);
+        // Same reason as the IPC initProvider action: createView does not attach.
+        browserManager.attachView(view);
         return { success: true, provider };
     } catch (e) {
         return { success: false, error: e.message };
@@ -3457,55 +3601,77 @@ ipcMain.handle('set-cookies', async (event, provider, cookiesJson) => {
         // Get the session for this provider
         const ses = session.fromPartition(config.partition, { cache: true });
 
-        // Clear existing cookies for this domain first
-        const existingCookies = await ses.cookies.get({});
-        for (const cookie of existingCookies) {
+        // An empty array is an explicit "clear this provider's jar", which is the
+        // documented recovery for a poisoned partition. A non-empty import is validated
+        // BEFORE anything is removed.
+        const explicitClear = cookies.length === 0;
+        const valid = [];
+        let rejected = 0;
+        if (!explicitClear) {
+            for (const cookie of cookies) {
+                if (!cookie || typeof cookie !== 'object') { rejected++; continue; }
+                const name = String(cookie.name || '').trim();
+                const domain = String(cookie.domain || '').trim();
+                if (!name || typeof cookie.value !== 'string' || !domain) { rejected++; continue; }
+                // Volatile Cloudflare/Datadog cookies are bound to the browser session
+                // that created them; replaying one poisons the provider view.
+                if (isVolatileCookie(name)) { rejected++; continue; }
+                // A mixed export must not write cookies for unrelated sites into this
+                // partition, and must not be able to clear them either.
+                if (!providerAllowsCookieDomain(provider, domain)) { rejected++; continue; }
+                valid.push(cookie);
+            }
+            if (!valid.length) {
+                return {
+                    success: false,
+                    error: 'No valid ' + provider + ' cookies in the import. Nothing was changed. ' +
+                        'Expected domains: ' + (PROVIDER_COOKIE_DOMAINS[provider] || []).join(', ') + '.',
+                    rejected
+                };
+            }
+        }
+
+        // Replace only this provider's cookies, not every cookie in the partition.
+        const removable = (await ses.cookies.get({}))
+            .filter((c) => providerAllowsCookieDomain(provider, c.domain));
+        // Snapshot so a set that fails for every cookie can restore the old session
+        // instead of leaving the provider logged out.
+        const snapshot = removable.map((c) => ({
+            name: c.name, value: c.value, domain: c.domain, path: c.path,
+            secure: c.secure, httpOnly: c.httpOnly, sameSite: c.sameSite,
+            expirationDate: c.expirationDate
+        }));
+        for (const cookie of removable) {
             try {
-                const url = `http${cookie.secure ? 's' : ''}://${cookie.domain.startsWith('.') ? cookie.domain.substring(1) : cookie.domain}${cookie.path || '/'}`;
-                await ses.cookies.remove(url, cookie.name);
+                await ses.cookies.remove(cookieUrl(cookie), cookie.name);
             } catch (e) {
-                // Ignore individual cookie removal errors
+                // Ignore individual cookie removal errors.
             }
         }
 
         // Calculate default expiration: 1 year from now (in seconds since epoch)
-        // Short expiry (like 2 days) causes random logouts — use long expiry
+        // Short expiry (like 2 days) causes random logouts - use long expiry
         const oneYearFromNow = Math.floor(Date.now() / 1000) + (365 * 24 * 60 * 60);
 
-        // Set the new cookies
         let setCount = 0;
         let errorCount = 0;
-        for (const cookie of cookies) {
+        for (const cookie of valid) {
             try {
-                // Never import a replayed Cloudflare/Datadog cookie; it is bound to the
-                // browser session that created it and poisons the provider view.
-                if (isVolatileCookie(cookie.name)) continue;
-
-                // Build the URL for setting the cookie
-                const domain = cookie.domain.startsWith('.') ? cookie.domain.substring(1) : cookie.domain;
-                const url = `http${cookie.secure !== false ? 's' : ''}://${domain}${cookie.path || '/'}`;
-
-                // Prepare cookie object for Electron
                 const cookieDetails = {
-                    url: url,
+                    url: cookieUrl(cookie),
                     name: cookie.name,
                     value: cookie.value,
                     domain: cookie.domain,
                     path: cookie.path || '/',
                     secure: cookie.secure !== false,
                     httpOnly: cookie.httpOnly === true,
-                    sameSite: cookie.sameSite || 'no_restriction'
+                    sameSite: cookie.sameSite || 'no_restriction',
+                    // IMPORTANT: Always set an expirationDate! Without it, cookies
+                    // become session cookies and get deleted on app close.
+                    expirationDate: (cookie.expirationDate && cookie.expirationDate > Date.now() / 1000)
+                        ? cookie.expirationDate
+                        : oneYearFromNow
                 };
-
-                // IMPORTANT: Always set an expirationDate!
-                // Without it, cookies become "session cookies" and get deleted on app close
-                if (cookie.expirationDate && cookie.expirationDate > Date.now() / 1000) {
-                    cookieDetails.expirationDate = cookie.expirationDate;
-                } else {
-                    // Default: expire in 1 year (was 2 days — too short!)
-                    cookieDetails.expirationDate = oneYearFromNow;
-                }
-
                 await ses.cookies.set(cookieDetails);
                 setCount++;
             } catch (e) {
@@ -3514,7 +3680,27 @@ ipcMain.handle('set-cookies', async (event, provider, cookiesJson) => {
             }
         }
 
-        console.log(`[Cookie] Set ${setCount} cookies for ${provider}, ${errorCount} failed`);
+        if (!explicitClear && setCount === 0) {
+            for (const c of snapshot) {
+                try {
+                    await ses.cookies.set({
+                        url: cookieUrl(c), name: c.name, value: c.value, domain: c.domain,
+                        path: c.path || '/', secure: c.secure !== false,
+                        httpOnly: c.httpOnly === true, sameSite: c.sameSite || 'no_restriction',
+                        ...(c.expirationDate ? { expirationDate: c.expirationDate } : {})
+                    });
+                } catch (e) { /* best effort */ }
+            }
+            await ses.cookies.flushStore();
+            return {
+                success: false,
+                error: 'No cookies could be imported; the previous ' + provider + ' session was restored.',
+                setCount, errorCount, rejected
+            };
+        }
+
+        console.log(`[Cookie] ${explicitClear ? 'Cleared' : 'Set'} ${explicitClear ? removable.length : setCount} ` +
+            `cookies for ${provider}, ${errorCount} failed, ${rejected} rejected`);
 
         // Backup cookies to file for restoration on next app start
         await backupCookies(provider, ses);
@@ -3530,9 +3716,16 @@ ipcMain.handle('set-cookies', async (event, provider, cookiesJson) => {
 
         return {
             success: true,
-            message: `Successfully set ${setCount} cookies. ${errorCount > 0 ? `(${errorCount} failed)` : ''} Reloading...`,
-            setCount,
-            errorCount
+            message: explicitClear
+                ? `Cleared ${removable.length} ${provider} cookies. Reloading...`
+                : `Successfully set ${setCount} cookies.` +
+                    (errorCount > 0 ? ` (${errorCount} failed)` : '') +
+                    (rejected > 0 ? ` (${rejected} irrelevant cookie(s) skipped)` : '') +
+                    ' Reloading...',
+            setCount: explicitClear ? 0 : setCount,
+            cleared: explicitClear ? removable.length : 0,
+            errorCount,
+            rejected
         };
     } catch (e) {
         console.error('[Cookie] Error:', e);
@@ -3550,16 +3743,9 @@ ipcMain.handle('get-cookies', async (event, provider) => {
         const ses = session.fromPartition(config.partition, { cache: true });
         const cookies = await ses.cookies.get({});
 
-        // Filter cookies for the provider's domain
-        const providerDomains = {
-            perplexity: 'perplexity.ai',
-            chatgpt: 'openai.com',
-            claude: 'claude.ai',
-            gemini: 'google.com'
-        };
-
-        const domain = providerDomains[provider];
-        const filteredCookies = cookies.filter(c => c.domain.includes(domain));
+        // Suffix match, not includes(): "evil-openai.com" contains "openai.com" but is
+        // not the provider's domain.
+        const filteredCookies = cookies.filter((c) => providerAllowsCookieDomain(provider, c.domain));
 
         return {
             success: true,

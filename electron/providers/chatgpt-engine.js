@@ -120,6 +120,12 @@
     // the wire value above is what the UI sends and what the server actually serves.
     var DEFAULT_MODEL = 'gpt-6-2-thinking';
     var DEFAULT_EFFORT = 'max';
+    // Engine failures that must not fall through to DOM typing or a silently
+    // downgraded endpoint. provider-api.cjs records the prefix so main-v2 can throw.
+    var TERMINAL = 'TERMINAL:';
+    var _isGpt6Model = function (model) {
+        return /^gpt-6(?:[.\-]|$)/i.test(String(model || ''));
+    };
 
     // Efforts seen on the wire: 'min'/'standard'/'extended'/'max' are the four stops
     // the GPT-6.2 power slider sends; 'max' is the top ("Extra High"). Not a closed
@@ -636,15 +642,37 @@
         if (effort) body.thinking_effort = effort;
         var headers = { 'Content-Type': 'application/json', 'Authorization': 'Bearer ' + token };
         if (_accountId) headers['ChatGPT-Account-Id'] = _accountId;
-        var res = await fetch('/backend-api/f/conversation/prepare', {
-            method: 'POST',
-            credentials: 'include',
-            headers: headers,
-            body: JSON.stringify(body)
-        });
-        if (!res.ok) return null;
-        var j = await res.json().catch(function () { return null; });
-        return j && j.conduit_token ? j.conduit_token : null;
+        var res;
+        try {
+            res = await fetch('/backend-api/f/conversation/prepare', {
+                method: 'POST',
+                credentials: 'include',
+                headers: headers,
+                body: JSON.stringify(body)
+            });
+        } catch (e) {
+            // A missing conduit token is what causes the legacy endpoint to serve a
+            // different model. For gpt-6 that downgrade must be visible, not silent.
+            if (_isGpt6Model(model)) {
+                throw new Error(TERMINAL + ' ChatGPT prepare request failed: ' +
+                    String(e && e.message || e));
+            }
+            return null;
+        }
+        if (res.ok) {
+            var j = await res.json().catch(function () { return null; });
+            return j && j.conduit_token ? j.conduit_token : null;
+        }
+        // 404/405 means the surface itself is unavailable; the legacy endpoint is the
+        // only route left. Older models may use it. For gpt-6 the legacy endpoint
+        // silently downgrades, so treat the failure as terminal instead.
+        if (res.status === 404 || res.status === 405) return null;
+        if (_isGpt6Model(model)) {
+            var detail = await res.text().catch(function () { return ''; });
+            throw new Error(TERMINAL + ' ChatGPT prepare failed (' + res.status + '): ' +
+                String(detail).substring(0, 200));
+        }
+        return null;
     }
 
     // ─── SSE Stream Parser ──────────────────────────
@@ -664,6 +692,27 @@
         // full message's channel.
         var _finalChannelSeen = false;
         var _lastMessageChannel = null;
+
+        // Apply one JSON-patch event from the delta stream. `o` matters: an `append`
+        // adds text, a `replace` supplies the new value for the part, and a `remove`
+        // must not be rendered as if it were content. Treating every string patch as
+        // an append duplicated text on replace and re-added text on remove.
+        function _applyPatchEvent(evt) {
+            if (!evt || evt.o !== 'patch' || !Array.isArray(evt.v)) return;
+            if (!(_finalChannelSeen || _lastMessageChannel === 'final')) return;
+            for (var pi = 0; pi < evt.v.length; pi++) {
+                var patch = evt.v[pi] || {};
+                if (typeof patch.p !== 'string' ||
+                    patch.p.indexOf('/message/content/parts/') === -1 ||
+                    typeof patch.v !== 'string') continue;
+                if (patch.o === 'append' || patch.o === 'add' || !patch.o) {
+                    streamText += patch.v;
+                } else if (patch.o === 'replace') {
+                    streamText = patch.v;
+                }
+                // 'remove': the part is gone; nothing to add.
+            }
+        }
 
         while (true) {
             var chunk = await reader.read();
@@ -731,17 +780,7 @@
                     //   {"o":"patch","v":[{"p":"/message/content/parts/0",
                     //                       "o":"append","v":"PONG"}]}
                     // The value is under v (not value), and the path is per-patch.
-                    if (parsed.o === 'patch' && Array.isArray(parsed.v)) {
-                        for (var pi = 0; pi < parsed.v.length; pi++) {
-                            var patch = parsed.v[pi] || {};
-                            if (typeof patch.p === 'string' &&
-                                patch.p.indexOf('/message/content/parts/') !== -1 &&
-                                typeof patch.v === 'string' &&
-                                (_finalChannelSeen || _lastMessageChannel === 'final')) {
-                                streamText += patch.v;
-                            }
-                        }
-                    }
+                    _applyPatchEvent(parsed);
 
                     // Older delta shapes, kept for the legacy endpoint and for providers
                     // that still send them.
@@ -786,6 +825,20 @@
                             if (_trailingJoined) fullText = _trailingJoined;
                             if (trailingMessage.id) _parentMessageId = trailingMessage.id;
                         }
+                        // A stream that ends without a final newline can still carry a
+                        // patch or delta in the buffer. Dropping it truncated the answer.
+                        _applyPatchEvent(trailingParsed);
+                        var trailingDelta = '';
+                        if (typeof trailingParsed.delta === 'string') trailingDelta = trailingParsed.delta;
+                        else if (trailingParsed.delta && typeof trailingParsed.delta.text === 'string') trailingDelta = trailingParsed.delta.text;
+                        else if (typeof trailingParsed.text === 'string') trailingDelta = trailingParsed.text;
+                        else if (typeof trailingParsed.message_delta === 'string') trailingDelta = trailingParsed.message_delta;
+                        else if (typeof trailingParsed.value === 'string' &&
+                            ((typeof trailingParsed.p === 'string' && trailingParsed.p.indexOf('/message/content/parts/') >= 0) ||
+                             (typeof trailingParsed.path === 'string' && trailingParsed.path.indexOf('/message/content/parts/') >= 0))) {
+                            trailingDelta = trailingParsed.value;
+                        }
+                        if (trailingDelta) streamText += trailingDelta;
                     }
                 } catch (e) {}
             }
@@ -1000,6 +1053,14 @@
             token, _model, _effort, _conversationId, _parent
         );
         var useNewEndpoint = !!conduitToken;
+        if (!useNewEndpoint && _isGpt6Model(_model)) {
+            // Deliberately surface this as a model-unavailable error: the supervisor's
+            // configured chain can then choose a model the legacy lane can actually
+            // serve, instead of silently answering as gpt-5.6 while claiming gpt-6.
+            throw new Error('ChatGPT model ' + _model + ' is not available on this ' +
+                'account: /f/conversation is unavailable and the legacy endpoint ' +
+                'silently downgrades gpt-6 models. Refusing to send.');
+        }
         if (conduitToken) headers['x-conduit-token'] = conduitToken;
         console.log('[Proxima ChatGPT] endpoint ' +
             (useNewEndpoint ? '/backend-api/f/conversation' : '/backend-api/conversation (legacy)') +

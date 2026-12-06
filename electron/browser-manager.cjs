@@ -386,13 +386,14 @@ class BrowserManager {
 
 
         view.webContents.on('did-finish-load', () => {
+            view._proximaLoadPending = false;
             console.log(`[${provider}] Page loaded`);
             if (this.mainWindow && !this.mainWindow.isDestroyed()) {
                 this.mainWindow.webContents.send('provider-loaded', { provider });
             }
         });
 
-
+        view._proximaLoadPending = true;
         view.webContents.loadURL(config.url);
 
         return view;
@@ -549,6 +550,57 @@ class BrowserManager {
     }
 
     /**
+     * Attach a view to the main window if it is not already attached.
+     *
+     * A BrowserView that was created but never added to a window still has a
+     * WebContents, so `ensureProvider` used to find it and return without ever
+     * attaching. `initProvider` created exactly that state: after an unload, the
+     * next send found a detached renderer. Keep attachment in one place so both
+     * the "already resident" and "newly created" paths behave the same.
+     */
+    attachView(view, bounds) {
+        if (!view || !this.mainWindow || this.mainWindow.isDestroyed()) return false;
+        try {
+            if (this.mainWindow.getBrowserViews().indexOf(view) === -1) {
+                this.mainWindow.addBrowserView(view);
+            }
+            // Parked off-screen: a BrowserView must belong to a window to run, and
+            // the app positions views itself when one is shown.
+            view.setBounds(bounds || { x: -20000, y: 0, width: 1200, height: 800 });
+            return true;
+        } catch (e) {
+            return false;
+        }
+    }
+
+    /**
+     * Wait for the current navigation to settle. A provider created by `initProvider`
+     * starts loading and returns immediately; without this the first send can run while
+     * the page is still the previous error document, and every fetch fails with
+     * "Failed to fetch" even though the tab recovers a second later.
+     */
+    async waitForLoad(view, timeoutMs) {
+        if (!view || view.webContents.isDestroyed()) return;
+        const wc = view.webContents;
+        // `isLoading()` is false in the gap between loadURL() and the navigation
+        // actually starting, so the view carries an explicit pending flag.
+        if (!view._proximaLoadPending && !wc.isLoading()) return;
+        await new Promise((resolve) => {
+            let settled = false;
+            const done = () => {
+                if (settled) return;
+                settled = true;
+                wc.removeListener('did-finish-load', done);
+                wc.removeListener('did-fail-load', done);
+                resolve();
+            };
+            wc.once('did-finish-load', done);
+            wc.once('did-fail-load', done);
+            setTimeout(done, timeoutMs || 30000);
+        });
+    }
+
+    /**
      * Guarantee a provider is live and its app is loaded, creating it if it was never
      * started or has been unloaded. Safe to call on every request: it is a no-op when the
      * view is already up, so the cost falls only on the first call after an unload.
@@ -559,35 +611,25 @@ class BrowserManager {
         if (!config) throw new Error(`Unknown provider: ${provider}`);
 
         let wc = this.getWebContents(provider);
-        if (wc) return wc;
+        if (wc) {
+            // A view created by initProvider can exist without ever being attached.
+            // Attach it here rather than handing back a detached renderer.
+            const existingView = this.views.get(provider);
+            this.attachView(existingView);
+            await this.waitForLoad(existingView, 30000);
+            return wc.isDestroyed() ? null : wc;
+        }
 
-        console.log(`[${provider}] not resident — loading ${config.url}`);
+        console.log(`[${provider}] not resident - loading ${config.url}`);
         const view = this.createView(provider);
         if (!view) return null;
-        if (this.mainWindow && !this.mainWindow.isDestroyed()) {
-            // Attached but parked off-screen: a BrowserView must belong to a window to
-            // run at all, and the app positions views itself when one is shown.
-            try {
-                this.mainWindow.addBrowserView(view);
-                view.setBounds({ x: -20000, y: 0, width: 1200, height: 800 });
-            } catch (e) { /* bounds are cosmetic here */ }
-        }
-        wc = this.getWebContents(provider);
-        if (!wc) return null;
-
-        await wc.loadURL(config.url);
-        // Wait for the app to actually boot, not merely for the document. Qwen in
-        // particular needs its anti-bot SDK initialised before any signed request, and
-        // returning too early would hand back a renderer that fails its first call.
-        await new Promise((resolve) => {
-            if (wc.isDestroyed()) return resolve();
-            if (!wc.isLoading()) return resolve();
-            const done = () => resolve();
-            wc.once('did-finish-load', done);
-            wc.once('did-fail-load', done);
-            setTimeout(done, 30000);
-        });
-        return wc.isDestroyed() ? null : wc;
+        this.attachView(view);
+        // createView already started the navigation. Do not start a second one here:
+        // a duplicate loadURL is exactly what used to race the retry and hand back an
+        // error document.
+        await this.waitForLoad(view, 30000);
+        const createdWc = this.getWebContents(provider);
+        return createdWc || null;
     }
 
     /**

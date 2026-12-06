@@ -66,12 +66,13 @@ function makeEngine(options = {}) {
             return json({ token: 'requirements-token' });
         }
         if (u === '/backend-api/f/conversation/prepare') {
+            if (options.prepareStatus) return json({ error: 'no' }, options.prepareStatus);
             if (options.prepareFails) return json({ error: 'no' }, 500);
             return json({ status: 'ok', conduit_token: 'conduit-token' });
         }
         if (u === '/backend-api/f/conversation') {
             if (options.delta) {
-                return sse([
+                var deltaEvents = [
                     { type: 'resume_conversation_token', conversation_id: CONV },
                     {
                         v: {
@@ -84,13 +85,34 @@ function makeEngine(options = {}) {
                         },
                         c: 0
                     },
-                    { type: 'message_marker', marker: 'final_channel_token' },
-                    {
+                    { type: 'message_marker', marker: 'final_channel_token' }
+                ];
+                if (options.deltaReplace) {
+                    deltaEvents.push({
+                        o: 'patch',
+                        v: [{ p: '/message/content/parts/0', o: 'append', v: 'PONG' }]
+                    });
+                    deltaEvents.push({
+                        o: 'patch',
+                        v: [{ p: '/message/content/parts/0', o: 'replace', v: options.reply || 'PONG2' }]
+                    });
+                } else if (options.deltaRemove) {
+                    deltaEvents.push({
+                        o: 'patch',
+                        v: [{ p: '/message/content/parts/0', o: 'append', v: options.reply || 'PONG' }]
+                    });
+                    deltaEvents.push({
+                        o: 'patch',
+                        v: [{ p: '/message/content/parts/0', o: 'remove', v: 'DELETE' }]
+                    });
+                } else {
+                    deltaEvents.push({
                         o: 'patch',
                         v: [{ p: '/message/content/parts/0', o: 'append', v: options.reply || 'DELTA' }]
-                    },
-                    { type: 'message_stream_complete' }
-                ]);
+                    });
+                }
+                deltaEvents.push({ type: 'message_stream_complete' });
+                return sse(deltaEvents);
             }
             return sse([
                 { conversation_id: CONV },
@@ -190,6 +212,18 @@ test('delta-encoded stream yields the final answer, not the reasoning patches', 
     assert.equal(api.conversationId(), CONV);
 });
 
+test('a replace patch replaces the part instead of appending to it', async () => {
+    const { api } = makeEngine({ delta: true, deltaReplace: true, reply: 'PONG2' });
+    const reply = await api.send('replace turn', {});
+    assert.equal(reply, 'PONG2');
+});
+
+test('a remove patch does not render its value as content', async () => {
+    const { api } = makeEngine({ delta: true, deltaRemove: true, reply: 'PONG' });
+    const reply = await api.send('remove turn', {});
+    assert.equal(reply, 'PONG');
+});
+
 test('a pinned conversation is loaded and chained from its current leaf', async () => {
     const { api, calls } = makeEngine({ reply: 'AGAIN' });
     const info = await api.setConversation('https://chatgpt.com/c/' + CONV);
@@ -232,6 +266,26 @@ test('prepare failure falls back to the legacy endpoint with the legacy body', a
     assert.equal(legacy.body.model, 'gpt-5-6-thinking');
     assert.equal(legacy.body.thinking_effort, 'extended');
     assert.ok(!legacy.headers['x-conduit-token'], 'legacy call carried a conduit token');
+});
+
+test('gpt-6 prepare failure is terminal instead of silently downgrading to legacy', async () => {
+    const { api, calls } = makeEngine({ prepareFails: true });
+    await assert.rejects(
+        () => api.send('gpt-6 turn', { model: 'gpt-6-2-thinking', thinkingEffort: 'max' }),
+        /TERMINAL: ChatGPT prepare failed \(500\)/
+    );
+    assert.ok(!calls.some((c) => c.url === '/backend-api/conversation'),
+        'gpt-6 must not be sent through the legacy endpoint');
+});
+
+test('gpt-6 without a conduit token reports model unavailable, not a downgrade', async () => {
+    const { api, calls } = makeEngine({ prepareStatus: 404 });
+    await assert.rejects(
+        () => api.send('gpt-6 turn', { model: 'gpt-6-pro', thinkingEffort: 'max' }),
+        /not available on this account/
+    );
+    assert.ok(!calls.some((c) => c.url === '/backend-api/conversation'),
+        'gpt-6 must not be sent through the legacy endpoint');
 });
 
 test('setConversation rejects a non-conversation URL', async () => {

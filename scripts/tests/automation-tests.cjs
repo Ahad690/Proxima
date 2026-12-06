@@ -548,6 +548,10 @@ function testChatGptOrchestration() {
     if (models.chatgpt.effort !== 'max') {
         throw new Error('ChatGPT default effort is not max');
     }
+    const expectedChatGptChain = ['gpt-6-2-thinking', 'gpt-6-pro', 'gpt-5-6-thinking'];
+    if (JSON.stringify(models.chatgpt.models) !== JSON.stringify(expectedChatGptChain)) {
+        throw new Error('models.json ChatGPT chain is not gpt-6.2 -> 6 Pro -> 5.6');
+    }
     if (!engine.includes('/backend-api/f/conversation/prepare') ||
         !engine.includes('/backend-api/f/conversation')) {
         throw new Error('ChatGPT engine does not use the /f/conversation + prepare flow');
@@ -559,8 +563,32 @@ function testChatGptOrchestration() {
         !engine.includes('setConversation: setConversation')) {
         throw new Error('ChatGPT engine has no resumable setConversation export');
     }
+    if (!engine.includes('TERMINAL') || !engine.includes('is not available on this')) {
+        throw new Error('ChatGPT engine does not refuse a silent gpt-6 legacy downgrade');
+    }
     if (!main.includes('conversationId: cgConv')) {
         throw new Error('main-v2 does not return the ChatGPT conversation id');
+    }
+    if (!main.includes('result.viaAPI')) {
+        throw new Error('main-v2 does not distinguish an API turn from a DOM turn');
+    }
+    if (!main.includes('isTerminalError')) {
+        throw new Error('main-v2 does not stop on a terminal engine error');
+    }
+    if (!main.includes('enabledProviders: enabled')) {
+        throw new Error('getStatus does not report enabledProviders');
+    }
+    if (!main.includes('providerAllowsCookieDomain') ||
+        !main.includes('safeStorage.isEncryptionAvailable')) {
+        throw new Error('cookie import/backup is missing domain validation or encryption');
+    }
+    const cacheWrite = mcp.indexOf('this.cache.set(message');
+    const cacheGuard = mcp.lastIndexOf('if (useCache)', cacheWrite);
+    if (cacheWrite === -1 || cacheGuard === -1 || cacheWrite - cacheGuard > 400) {
+        throw new Error('MCP response cache is written even when useCache is false');
+    }
+    if (!mcp.includes('new_chat and conversation_id are mutually exclusive')) {
+        throw new Error('ask_chatgpt accepts contradictory new_chat + conversation_id');
     }
     if (!mcp.includes("'ask_chatgpt'") || !mcp.includes('conversation_id') ||
         !mcp.includes('thinkingEffort')) {
@@ -573,8 +601,19 @@ function testChatGptOrchestration() {
     if (!supervisor.includes('providers[provider]')) {
         throw new Error('supervisor.cjs does not keep per-provider state');
     }
+    if (!supervisor.includes('saveProviderState')) {
+        throw new Error('supervisor.cjs does not merge/atomically save provider state');
+    }
     if (!preflight.includes("'ask_chatgpt'")) {
         throw new Error('preflight does not require ask_chatgpt');
+    }
+    if (!preflight.includes('chatgpt_conversation') || !preflight.includes("'providers'")) {
+        throw new Error('preflight does not require the new MCP orchestration tools');
+    }
+    if (!preflight.includes('status.enabledProviders') ||
+        !preflight.includes('chatgpt-media') ||
+        preflight.includes('email: j.user')) {
+        throw new Error('preflight is not provider-scoped (enabled/media/email)');
     }
     console.log('✅ ChatGPT Orchestration Wiring tests passed.');
 }
@@ -589,6 +628,18 @@ function testChatGptOrchestrationTransport() {
             (r.stdout || '') + (r.stderr || ''));
     }
     console.log('✅ ChatGPT Orchestration Transport tests passed.');
+}
+
+function testProviderApiContract() {
+    console.log('Testing Provider API Error Contract...');
+    const r = require('child_process').spawnSync(process.execPath,
+        ['--test', path.join(__dirname, 'provider-api-test.cjs')],
+        { encoding: 'utf8' });
+    if (r.status !== 0) {
+        throw new Error('provider-api-test failed:\n' +
+            (r.stdout || '') + (r.stderr || ''));
+    }
+    console.log('✅ Provider API Error Contract tests passed.');
 }
 
 function testMcpOrchestrationSurface() {
@@ -620,6 +671,7 @@ try {
     testChatGPTUpload();
     testChatGptOrchestration();
     testChatGptOrchestrationTransport();
+    testProviderApiContract();
     testMcpOrchestrationSurface();
     console.log('\n✨ All automation tests passed!');
 } catch (e) {

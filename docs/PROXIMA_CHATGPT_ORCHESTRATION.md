@@ -86,7 +86,22 @@ node $S --provider chatgpt --message-file turn4.txt `
 node $S --tool ask_chatgpt --arg "message=Reply with PONG only." --arg new_chat=true
 ```
 
-Exit codes: `0` ok, `2` the tool reported an error, `1` transport failure.
+> Exit codes: `0` ok, `2` the tool reported an error, `1` transport failure.
+
+Inspect and control the same surface through MCP:
+
+```powershell
+# read the active thread, or one specific thread (read-only)
+node $S --tool chatgpt_conversation
+node $S --tool chatgpt_conversation --arg conversation_id=<uuid>
+
+# loaded providers, active provider, RAM
+node $S --tool providers --arg action=status
+
+# free RAM without logging out; the next message reloads the tab
+node $S --tool providers --arg action=lean --arg keep=chatgpt
+node $S --tool providers --arg action=unload --arg "providers=gemini,claude"
+```
 
 ### State file
 
@@ -134,6 +149,16 @@ reply. A failed turn never overwrites the remembered id.
 The chain is tried in order. `gpt-6-2-thinking` is the GPT-6.2 thinking lane and is the
 default. `gpt-6-pro` is the picker's "6 Pro" alias. `gpt-5-6-thinking` is the last
 known-good fallback and leaves on 2026-12-23.
+
+This order is the order in `models.json`; it is not re-sorted by family or version. A
+runtime "last working" model is appended after the configured candidates. That distinction
+matters because `gpt-6-pro` is a different family from the thinking models and a sort would
+move it after `gpt-5-6-thinking`.
+
+For `gpt-6-*` models the engine refuses the legacy endpoint. If `/f/conversation/prepare`
+is unavailable the turn fails as model-unavailable so the chain can move to a model the
+legacy lane can actually serve; an auth/rate-limit/server failure is terminal and is never
+turned into a silent downgrade or a DOM send.
 
 Explicit call arguments win over the chain:
 
@@ -226,13 +251,18 @@ has actually read the repository.
   onto its current leaf. A temporary chat is local-only; the API returns 404 for it, so
   the engine fails instead of silently starting a new thread.
 - **Endpoint.** ChatGPT uses `/backend-api/f/conversation` with a conduit token. The
-  legacy `/backend-api/conversation` endpoint is kept as a fallback; on that path the
-  GPT-6 models may downgrade.
+  legacy `/backend-api/conversation` endpoint remains for older models; `gpt-6-*` requests
+  refuse it rather than accept a silent downgrade.
+- **Pinned empty body.** If a pinned or `new_chat` turn returns an early empty API body,
+  the call fails explicitly. It does not fall back to scraping the visible DOM, which may
+  be showing a different conversation.
 - **Already-initialized mode.** `login --headed` passes an explicit `headless:false` to
   `initProvider` so the window opens immediately. If a provider is already initialized,
   restart Proxima (or unload it) before changing its headless mode.
 - **Conversation id on the reply.** `main-v2` returns the ChatGPT conversation id on
   every send, so `ask_chatgpt` appends the same `_conversation_id` marker Claude does.
+  The id is read from the engine only when the turn actually went through the API; a DOM
+  turn reads the id from the page URL instead of reporting a stale engine id.
 
 ---
 
@@ -243,7 +273,7 @@ has actually read the repository.
 | First turn works but the state file stays empty | The reply had no `_conversation_id` marker. Check the reply tail; confirm the ChatGPT tab is logged in and the turn succeeded. |
 | `ChatGPT API error (403)` | The sentinel/conduit token was rejected. Restart Proxima so the current engine is injected, and confirm the ChatGPT tab is logged in. |
 | `ChatGPT conversation load failed (404)` | The id is wrong, the thread was deleted, or it was a temporary chat. Start a new thread with `--new`. |
-| `--f/conversation unavailable` in the log | The account/deployment rejected the new endpoint; the engine fell back to the legacy path. GPT-6 may downgrade; check the reply's model. |
+| `--f/conversation unavailable` in the log | The account/deployment rejected the new endpoint. For `gpt-6-*` the engine refuses the legacy downgrade: the chain moves to a model the legacy lane can serve, or the turn fails as model-unavailable. |
 | The model is not `gpt-6-2-thinking` | Pass `--model gpt-6-2-thinking` explicitly, or check `models.json` and the provider's model chain. |
 | `MCP server exited` | Run `node src/mcp-server-v3.js` by hand to see the error; then `node tools/orchestrate/preflight.cjs --provider chatgpt`. |
 

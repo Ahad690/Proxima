@@ -90,25 +90,36 @@ function testProviderChains() {
         claude: { models: ['claude-opus-5-5'] }
     });
 
+    // models.json is an ordered fallback chain. Sorting used to reorder families,
+    // which silently changed an explicit gpt-6.2 -> gpt-6-pro -> gpt-5.6 chain.
     assert.deepStrictEqual(registry.getChain('chatgpt'),
-        ['gpt-6.2-thinking', 'gpt-6-thinking'], 'chatgpt chain sorted by version');
+        ['gpt-6-thinking', 'gpt-6.2-thinking'], 'chatgpt chain keeps configured order');
     assert.strictEqual(registry.getEffort('chatgpt'), 'high');
     assert.deepStrictEqual(registry.getChain('qwen'),
-        ['qwen3.9-max', 'qwen3.8-max'], 'qwen chain sorted by version');
+        ['qwen3.8-max', 'qwen3.9-max'], 'qwen chain keeps configured order');
 
     registry.rememberWorking('chatgpt', 'gpt-6-thinking');
     assert.deepStrictEqual(registry.getChain('chatgpt'),
-        ['gpt-6.2-thinking', 'gpt-6-thinking'], 'an existing fallback stays in place');
+        ['gpt-6-thinking', 'gpt-6.2-thinking'], 'an existing fallback stays in place');
 
     // A last-working model that is no longer in the config is still tried, after
-    // the newer configured candidates. That is the safety net.
+    // the configured candidates. That is the safety net.
     registry.rememberWorking('chatgpt', 'gpt-5.6-thinking');
     assert.deepStrictEqual(registry.getChain('chatgpt'),
-        ['gpt-6.2-thinking', 'gpt-6-thinking', 'gpt-5.6-thinking']);
+        ['gpt-6-thinking', 'gpt-6.2-thinking', 'gpt-5.6-thinking']);
 
     registry.rememberWorking('qwen', 'qwen3.7-max');
     assert.deepStrictEqual(registry.getChain('qwen'),
-        ['qwen3.9-max', 'qwen3.8-max', 'qwen3.7-max']);
+        ['qwen3.8-max', 'qwen3.9-max', 'qwen3.7-max']);
+
+    // The exact production chain must survive cross-family ordering: 6 Pro is a
+    // separate family from the thinking models, and belongs between 6.2 and 5.6.
+    const prod = makeRegistry({
+        chatgpt: { models: ['gpt-6-2-thinking', 'gpt-6-pro', 'gpt-5-6-thinking'] }
+    }).registry;
+    assert.deepStrictEqual(prod.getChain('chatgpt'),
+        ['gpt-6-2-thinking', 'gpt-6-pro', 'gpt-5-6-thinking'],
+        'production ChatGPT chain must not be re-sorted by family');
 
     // Claude's chain comes from the Anthropic resolver (API latest + config); the
     // registry only merges the last-working fallback into it.
@@ -130,7 +141,7 @@ function testProviderChains() {
     registry.reload();
     assert.deepStrictEqual(registry.getChain('qwen'),
         ['qwen3.10-max', 'qwen3.9-max', 'qwen3.7-max'],
-        'reload must re-read the file and sort multi-digit minors numerically');
+        'reload must re-read the file and keep its order');
 
     fs.rmSync(tmp, { recursive: true, force: true });
 }

@@ -108,14 +108,21 @@ node $S --message-file turn3.txt --attach ./report.md --attach ./review.json \
 # call any other Proxima MCP tool
 node $S --tool claude_artifacts --arg conversation_id=<uuid>
 node $S --tool ask_qwen --arg "message=..." --arg session=orchestrator
+node $S --tool chatgpt_conversation --arg conversation_id=<uuid>
+node $S --tool providers --arg action=status
+node $S --tool providers --arg action=lean --arg keep=chatgpt
 ```
 
 The ChatGPT supervisor defaults to `gpt-6-2-thinking` at `thinking_effort: "max"` —
 the picker's GPT-6.2 / Extra High lane. Pass `--model` / `--effort` to override it.
-A single state file keeps `providers.claude` and `providers.chatgpt` apart.
+The chain is consumed in `models.json` order; a runtime "last working" model is appended,
+not sorted into the middle. A single state file keeps `providers.claude` and
+`providers.chatgpt` apart, and a state write re-reads the file and merges the current
+provider so overlapping Claude/ChatGPT supervisors do not erase each other's turn count.
 
 Thread selection is layered: `--conversation-id` wins, then the state file, and `--new`
-overrides both. Exit codes: `0` ok, `2` the tool reported an error, `1` transport failure.
+overrides both. `--new` and `--conversation-id` together are rejected. Exit codes: `0` ok,
+`2` the tool reported an error, `1` transport failure.
 
 **Keep the state file.** Claude's conversation id lives in memory in the page, so a tab
 reload silently starts a fresh thread and the supervisor loses everything it knew. The

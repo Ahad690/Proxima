@@ -228,11 +228,43 @@ function writeProviderState(st, provider, next) {
     }
 }
 
+/**
+ * Merge this turn's provider entry into the state on disk and write atomically.
+ *
+ * Two supervisors (one Claude, one ChatGPT) can overlap. Each only owns its own
+ * `providers.<name>` entry, so re-read immediately before writing and merge that one
+ * entry instead of replacing the whole file with a stale snapshot. The temp+rename
+ * keeps a crash from leaving half-written JSON behind.
+ */
+function saveProviderState(statePath, st, provider) {
+    const disk = loadState(statePath);
+    disk.providers = Object.assign({}, disk.providers || {});
+    disk.providers[provider] = st.providers[provider];
+    // Keep another process's entry if it appeared after we loaded.
+    for (const name of Object.keys(st.providers || {})) {
+        if (name !== provider && !disk.providers[name]) {
+            disk.providers[name] = st.providers[name];
+        }
+    }
+    if (disk.providers.claude) {
+        disk.conversationId = disk.providers.claude.conversationId;
+        disk.turns = disk.providers.claude.turns;
+        disk.updatedAt = disk.providers.claude.updatedAt;
+    }
+    const tmp = statePath + '.' + process.pid + '.tmp';
+    fs.writeFileSync(tmp, JSON.stringify(disk, null, 2));
+    fs.renameSync(tmp, statePath);
+}
+
 (async () => {
     const args = parseArgs(process.argv);
 
     if (args.provider !== 'claude' && args.provider !== 'chatgpt') {
         console.error('--provider must be claude or chatgpt (got "' + args.provider + '")');
+        process.exit(1);
+    }
+    if (args.isNew && args.conversationId) {
+        console.error('--new and --conversation-id are mutually exclusive');
         process.exit(1);
     }
 
@@ -293,7 +325,7 @@ function writeProviderState(st, provider, next) {
             turns: (pstate.turns || 0) + 1,
             updatedAt: new Date().toISOString()
         });
-        fs.writeFileSync(args.state, JSON.stringify(st, null, 2));
+        saveProviderState(args.state, st, args.provider);
     }
 
     const turnsNow = providerState(st, args.provider).turns;

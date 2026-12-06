@@ -244,6 +244,20 @@ function newestMtime(files) {
             'answered a ping then failed getStatus (' + e.message + ')');
         return finish();
     }
+    // A loaded but disabled provider still has a view and a valid session, so every
+    // readiness check below can pass while the MCP handler refuses the call. Check the
+    // same enabled list the MCP layer reads.
+    if (Array.isArray(status.enabledProviders)) {
+        if (status.enabledProviders.indexOf(provider) === -1) {
+            record(provider + ' enabled', 'FAIL',
+                provider + ' is disabled in Proxima settings; MCP calls will refuse it');
+        } else {
+            record(provider + ' enabled', 'PASS', provider + ' is enabled');
+        }
+    } else {
+        record(provider + ' enabled', 'WARN',
+            'this Proxima build does not report enabledProviders — cannot verify the MCP gate');
+    }
     // A port reached any way other than the app's own record means something is out of
     // step, and the next tool along may resolve it differently. Worth saying.
     if (IPC_VIA === 'fallback' || IPC_VIA === 'settings.json') {
@@ -322,13 +336,13 @@ function newestMtime(files) {
     try {
         const raw = await evalIn('chatgpt',
             '(async () => { try { const r = await fetch("/api/auth/session", { credentials: "include" }); ' +
-            'const j = await r.json(); return JSON.stringify({ ok: r.ok, accessToken: !!j.accessToken, ' +
-            'email: j.user && j.user.email || null }); } catch (e) { ' +
+            'const j = await r.json(); return JSON.stringify({ ok: r.ok, accessToken: !!j.accessToken }); } catch (e) { ' +
             'return JSON.stringify({ error: String(e && e.message || e) }); } })()', 30000);
         const s = JSON.parse(raw);
         if (s.accessToken) {
-            record('ChatGPT session', 'PASS',
-                'logged in' + (s.email ? ' as ' + s.email : ''));
+            // No email here: diagnostics and --json output are often pasted into logs or
+            // shared with another agent, and the address adds nothing to "authenticated".
+            record('ChatGPT session', 'PASS', 'authenticated (accessToken present)');
         } else {
             record('ChatGPT session', wantChatgpt ? 'FAIL' : 'WARN',
                 'no accessToken — log in to chatgpt.com in the Proxima tab');
@@ -409,7 +423,10 @@ function newestMtime(files) {
     // ── 4. MCP surface ───────────────────────────────
     try {
         const tools = await mcpToolNames(40000);
-        const need = ['ask_claude', 'ask_chatgpt', 'ask_qwen', 'claude_conversation', 'claude_artifacts'];
+        const need = [
+            'ask_claude', 'ask_chatgpt', 'ask_qwen', 'claude_conversation',
+            'claude_artifacts', 'chatgpt_conversation', 'providers'
+        ];
         const missing = need.filter((t) => tools.indexOf(t) === -1);
         if (missing.length) record('MCP tools', 'FAIL', 'missing ' + missing.join(', '));
         else record('MCP tools', 'PASS', tools.length + ' tools, all orchestration tools present');
@@ -444,15 +461,24 @@ function newestMtime(files) {
             'nothing listening — start it with tools/qa-video-review/start-browser.cjs when you need the QA pipeline');
     }
 
-    // ── 6. Artifact output directory ─────────────────
-    const artDir = path.join(process.env.APPDATA || process.env.HOME || '.', 'proxima', 'claude-artifacts');
+    // ── 6. Output directory ─────────────────
+    // The selected provider only needs its own destination. Checking Claude's directory
+    // for a ChatGPT run failed on machines where that path was unavailable, for a
+    // provider that writes generated media under chatgpt-media instead.
+    const artDir = path.join(
+        process.env.APPDATA || process.env.HOME || '.',
+        'proxima',
+        wantChatgpt ? 'chatgpt-media' : 'claude-artifacts'
+    );
     try {
         fs.mkdirSync(artDir, { recursive: true });
         const probe = path.join(artDir, '.preflight');
         fs.writeFileSync(probe, 'x'); fs.unlinkSync(probe);
-        record('artifact directory writable', 'PASS', artDir);
+        record((wantChatgpt ? 'ChatGPT media' : 'Claude artifact') + ' directory writable',
+            'PASS', artDir);
     } catch (e) {
-        record('artifact directory writable', 'FAIL', artDir + ' — ' + e.message);
+        record((wantChatgpt ? 'ChatGPT media' : 'Claude artifact') + ' directory writable',
+            'FAIL', artDir + ' — ' + e.message);
     }
 
     finish();
