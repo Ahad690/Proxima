@@ -521,13 +521,22 @@ function createWindow() {
 
                 }
 
-                await sleep(1500); // Give time for page to start loading
-
-                // Setup auto-inject for API scripts (all providers)
+                // Setup auto-inject BEFORE the 1.5s wait. A cached page can finish
+                // loading inside that window, and the did-finish-load listener attached
+                // afterwards never fires. That left the engine uninjected until the
+                // first send; the first preflight then reported a false "engine build
+                // missing" on a perfectly good build.
                 const wc = browserManager.getWebContents(provider);
                 if (wc) {
                     providerAPI.setupAutoInject(provider, wc);
+                    if (!wc.isLoading()) {
+                        providerAPI.ensureAPI(provider, wc).catch((e) => {
+                            console.error(`[ProviderAPI] immediate inject failed for ${provider}:`, e.message);
+                        });
+                    }
                 }
+
+                await sleep(1500); // Give time for page to start loading
             } catch (err) {
                 console.error(`[Agent Hub] Error initializing ${provider}:`, err.message);
             }
@@ -783,6 +792,25 @@ async function handleMCPRequest(request) {
                 const loggedIn = await browserManager.isLoggedIn(provider);
                 return { success: true, provider, loggedIn };
 
+            // Import cookies into a provider partition from the automation layer. The
+            // renderer already has the one implementation; calling it keeps the domain
+            // filtering, backup, flush and reload in one place. Needed when a stored
+            // session has expired but a valid export is available.
+            case 'setCookies': {
+                if (!data || !Array.isArray(data.cookies)) {
+                    return { success: false, error: 'setCookies requires data.cookies[]' };
+                }
+                if (!mainWindow || mainWindow.webContents.isDestroyed()) {
+                    return { success: false, error: 'main window is not available' };
+                }
+                const payload = JSON.stringify(data.cookies);
+                const res = await mainWindow.webContents.executeJavaScript(
+                    'window.agentHub.setCookies(' + JSON.stringify(provider) + ', ' +
+                    JSON.stringify(payload) + ')'
+                );
+                return { success: !!(res && res.success), provider, result: res };
+            }
+
             case 'sendMessage':
                 // Extract options — Perplexity uses modelPreference, ChatGPT uses model,
                 // Claude uses model + effort, and modelChain when no explicit model was
@@ -1012,7 +1040,17 @@ async function handleMCPRequest(request) {
                             console.error('[ChatGPTMedia] save failed: ' + e.message);
                             return [];
                         });
-                        if (images.length) return { success: true, provider, result, media: images };
+                        // The conversation id is what makes a ChatGPT thread resumable.
+                        // Hand it back every time for the same reason Claude does: a
+                        // caller that is never told the id can never return to the
+                        // thread, and a tab reload loses it forever.
+                        if (images.length) {
+                            return {
+                                success: true, provider, result, media: images,
+                                conversationId: cgConv || undefined
+                            };
+                        }
+                        return { success: true, provider, result, conversationId: cgConv || undefined };
                     }
                     return { success: true, provider, result };
                 }
@@ -1400,10 +1438,12 @@ async function sendMessageToProvider(provider, message, forceDOM = false, option
     // showing. Observed before this guard existed: a send pinned to a dead uuid fell
     // through to DOM and was answered in an unrelated conversation, and the caller was
     // told it succeeded. A wrong-thread success is worse than any failure.
-    if (provider === 'claude' && (options.conversationId || options.newChat)) {
-        const why = providerAPI.lastError('claude');
+    if ((provider === 'claude' || provider === 'chatgpt') &&
+        (options.conversationId || options.newChat)) {
+        const why = providerAPI.lastError(provider);
         throw new Error(
-            'Claude: the API send failed while a specific conversation was pinned (' +
+            (provider === 'claude' ? 'Claude' : 'ChatGPT') +
+            ': the API send failed while a specific conversation was pinned (' +
             (options.conversationId || 'new_chat') + '). Refusing to fall back to DOM ' +
             'typing, which would deliver this message to whichever conversation the tab ' +
             'currently has open.' + (why ? ' Engine error: ' + why : ''));

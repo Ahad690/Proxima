@@ -97,47 +97,30 @@
     }
 
     // ─── Default model and effort ───────────────────
-    // GPT-5.6 Sol on the thinking lane, at the picker's "High" preset.
+    // Captured from the live chatgpt.com picker on 2026-12-06. The picker exposes
+    // "Latest", "GPT-6.2", "GPT-6" and "GPT-5.6". Selecting GPT-6.2 and moving the
+    // Power slider to "Extra High" (4 of 4) sends exactly:
     //
-    // Read off /backend-api/models -> versions[id=5.6].intelligence_presets, which is
-    // where the app encodes what each picker entry actually sends:
-    //   Instant  gpt-5-6-instant
-    //   Medium   gpt-5-6-thinking   thinking_effort 'standard'
-    //   High     gpt-5-6-thinking   thinking_effort 'extended'
-    // So 'extended' IS high — it is not a third level above it.
+    //   model: 'gpt-6-2-thinking'
+    //   thinking_effort: 'max'
     //
-    // NOT gpt-6-sol-wm. That slug is listed by /backend-api/models and looks like the
-    // obvious pick for "GPT-6 Sol", but it is in no versions[].slugs and this account
-    // cannot use it: asking for it returns a reply whose model_slug is gpt-5-6 — the
-    // INSTANT lane. Measured, all four downgrading identically:
-    //   gpt-6-sol-wm   -> gpt-5-6     gpt-6-luna-wm  -> gpt-5-6
-    //   gpt-6-astra-wm -> gpt-5-6     gpt-5.6-sol-wm -> gpt-5-6
-    // Defaulting to it would have silently removed thinking altogether. The 5.6 family
-    // is itself branded "Sol" (gpt-5-6* all carry the title "GPT-5.6 Sol"), which is
-    // where the name confusion comes from.
+    // The request goes to /backend-api/f/conversation after a
+    // /backend-api/f/conversation/prepare call whose conduit_token rides back as
+    // x-conduit-token. The old /backend-api/conversation endpoint silently downgraded
+    // the gpt-6-* slugs to the 5.6 instant lane; that was the missing piece, not the
+    // payload shape. Use the new endpoint for modern models and keep the old one as a
+    // fallback for accounts/surfaces that reject it.
     //
-    // Do not verify a slug by reading message.metadata.model_slug back and comparing:
-    // a deliberately bogus 'gpt-6-nonexistent-zz' came back echoed as itself, so that
-    // field confirms nothing on its own. Only the server REWRITING it is evidence.
-    // gpt-6-astra-wm is NOT the default, though it is the one we want. Measured on a
-    // fresh conversation against the live engine: asking for it returns a reply whose
-    // model_slug is gpt-5-6, the INSTANT lane — a downgrade, not an upgrade — while the
-    // effort field IS honoured (the reply carries max). Same for luna/astra/sol -wm.
-    //
-    // The missing piece is the rest of the captured flow, not the payload: the app posts
-    // to /backend-api/f/conversation after a /f/conversation/prepare call whose
-    // conduit_token rides back as x-conduit-token. Implement that and this can move to
-    // 'gpt-6-astra-wm' with DEFAULT_EFFORT 'max'.
-    //
-    // Until then the thinking lane is the best that actually serves: 'extended' is the
-    // 5.6 picker's High preset, and High is its maximum.
-    var DEFAULT_MODEL = 'gpt-5-6-thinking';
-    var DEFAULT_EFFORT = 'extended';
+    // /backend-api/models still lists -wm slugs (gpt-6.2-astra-wm and friends), but the
+    // real picker does not send them. Do not substitute a slug that looks more "Astra":
+    // the wire value above is what the UI sends and what the server actually serves.
+    var DEFAULT_MODEL = 'gpt-6-2-thinking';
+    var DEFAULT_EFFORT = 'max';
 
-    // Efforts seen on the wire. 'standard'/'extended' are the 5.6 picker's Medium/High;
-    // 'max' is what the app sends for Astra. Not a closed list — it is what has been
-    // observed, and the server has not been made to enumerate it.
-    var EFFORTS_SEEN = ['standard', 'extended', 'max'];
+    // Efforts seen on the wire: 'min'/'standard'/'extended'/'max' are the four stops
+    // the GPT-6.2 power slider sends; 'max' is the top ("Extra High"). Not a closed
+    // list — it is what has been observed.
+    var EFFORTS_SEEN = ['min', 'standard', 'extended', 'max'];
 
     // ─── State ───────────────────────────────────────
     var _conversationId = null;
@@ -538,6 +521,128 @@
         return result;
     }
 
+    // ─── Conversation targeting ─────────────────────
+    // ChatGPT threads are addressable by uuid. The engine used to keep the id only in
+    // memory, so a tab reload silently started a new thread and an orchestrator lost its
+    // supervisor. These helpers make a thread resumable from a bare uuid or a
+    // https://chatgpt.com/c/<uuid> URL, the same contract ask_claude has.
+
+    function normalizeConversationId(value) {
+        if (!value) return null;
+        var s = String(value).trim();
+        var m = s.match(/\/c\/([0-9a-f-]{36})/i);
+        if (m) return m[1];
+        if (/^[0-9a-f-]{36}$/i.test(s)) return s;
+        return null;
+    }
+
+    function _conversationIdFromUrl() {
+        try {
+            var m = String(location.pathname || '').match(/\/c\/([0-9a-f-]{36})/i);
+            return m ? m[1] : null;
+        } catch (e) {
+            return null;
+        }
+    }
+
+    function _latestMappingId(j) {
+        if (!j || !j.mapping || typeof j.mapping !== 'object') return null;
+        var best = null;
+        for (var key in j.mapping) {
+            if (!Object.prototype.hasOwnProperty.call(j.mapping, key)) continue;
+            var node = j.mapping[key];
+            if (!node) continue;
+            var msg = node.message || {};
+            if (!msg.id) continue;
+            // Prefer the current leaf; otherwise the last assistant message is the
+            // safest parent for the next turn.
+            if (msg.author && msg.author.role === 'assistant') best = msg.id;
+            else if (!best) best = msg.id;
+        }
+        return best;
+    }
+
+    async function _loadConversation(token, id) {
+        var headers = { 'Authorization': 'Bearer ' + token };
+        if (_accountId) headers['ChatGPT-Account-Id'] = _accountId;
+        var res = await fetch('/backend-api/conversation/' + encodeURIComponent(id) +
+            '?num_turns=10&include_has_versions=true', {
+            credentials: 'include',
+            headers: headers
+        });
+        if (!res.ok) {
+            var text = await res.text().catch(function () { return ''; });
+            var err = new Error('ChatGPT conversation load failed (' + res.status + '): ' +
+                text.slice(0, 200));
+            err.kind = res.status === 404 || res.status === 403 ? 'auth' : 'upstream';
+            err.retryable = false;
+            throw err;
+        }
+        return await res.json();
+    }
+
+    async function setConversation(value) {
+        var id = normalizeConversationId(value);
+        if (!id) {
+            throw new Error('ChatGPT conversation id required (bare uuid or /c/<uuid> URL)');
+        }
+        var token = await _getToken();
+        var info = await _loadConversation(token, id);
+        var leaf = info && (info.current_node || _latestMappingId(info));
+        if (!leaf) throw new Error('ChatGPT conversation has no current node: ' + id);
+        _conversationId = id;
+        _parentMessageId = leaf;
+        console.log('[Proxima ChatGPT] pinned conversation ' + id + ' at ' + leaf);
+        return { conversationId: id, parentMessageId: leaf };
+    }
+
+    async function conversationInfo(value) {
+        var id = normalizeConversationId(value) || _conversationId;
+        if (!id) return { conversationId: null, parentMessageId: _parentMessageId };
+        var token = await _getToken();
+        var info = await _loadConversation(token, id);
+        return {
+            conversationId: id,
+            parentMessageId: info.current_node || _latestMappingId(info),
+            title: info.title || null,
+            createTime: info.create_time || null,
+            updateTime: info.update_time || null
+        };
+    }
+
+    // The current chat surface writes through /backend-api/f/conversation. It requires a
+    // conduit token minted by /f/conversation/prepare; without it the server accepts the
+    // request but silently serves the legacy 5.6 lane for gpt-6-* models.
+    async function _prepareConversation(token, model, effort, conversationId, parentMessageId) {
+        var body = {
+            client_prepare_state: 'sent',
+            action: 'next',
+            history_and_training_disabled: false,
+            model: model,
+            parent_message_id: parentMessageId || 'client-created-root',
+            timezone: (Intl.DateTimeFormat().resolvedOptions().timeZone || 'UTC'),
+            timezone_offset_min: new Date().getTimezoneOffset(),
+            model_response_contracts: [{ id: 'web.mica.v1' }],
+            is_do_not_remember: false,
+            local_function_names: ['local.continue_in_work'],
+            client_prepare_dispatch: 'debounced',
+            client_prepare_source: 'composer_editor_state'
+        };
+        if (conversationId) body.conversation_id = conversationId;
+        if (effort) body.thinking_effort = effort;
+        var headers = { 'Content-Type': 'application/json', 'Authorization': 'Bearer ' + token };
+        if (_accountId) headers['ChatGPT-Account-Id'] = _accountId;
+        var res = await fetch('/backend-api/f/conversation/prepare', {
+            method: 'POST',
+            credentials: 'include',
+            headers: headers,
+            body: JSON.stringify(body)
+        });
+        if (!res.ok) return null;
+        var j = await res.json().catch(function () { return null; });
+        return j && j.conduit_token ? j.conduit_token : null;
+    }
+
     // ─── SSE Stream Parser ──────────────────────────
 
     async function _parseSSEStream(response) {
@@ -549,6 +654,12 @@
         // Reset per turn. A module-level array would carry the previous turn's image
         // into this one, which reads as a brand-new generation to the caller.
         var _pendingImages = [];
+        // The /f/conversation stream marks the final answer with a `final_channel_token`
+        // marker, then sends content patches. Reasoning patches (channel analysis) must
+        // not be concatenated into the reply, so track both the marker and the last
+        // full message's channel.
+        var _finalChannelSeen = false;
+        var _lastMessageChannel = null;
 
         while (true) {
             var chunk = await reader.read();
@@ -574,35 +685,62 @@
                         _conversationId = parsed.conversation_id;
                     }
 
-                    // BEFORE the role filter, deliberately. An image arrives on a message
-                    // whose author.role is 'tool', so anything gated on 'assistant' never
-                    // sees it — which is exactly how images were dropped with no error
-                    // anywhere. The parts.join() below was never the problem; it never ran.
-                    if (parsed && parsed.message) collectImageParts(parsed.message, _pendingImages);
+                    // Two wire shapes exist:
+                    //   old:  {"message": {...}}
+                    //   new:  {"v": {"message": {...}}, "c": 1}   (delta_encoding v1)
+                    // The new shape was measured on the live /f/conversation endpoint; it
+                    // sends full message adds and then JSON-patch events.
+                    var _m = parsed && (parsed.message || (parsed.v && parsed.v.message));
+                    if (_m) {
+                        // BEFORE the role filter, deliberately. An image arrives on a
+                        // message whose author.role is 'tool', so anything gated on
+                        // 'assistant' never sees it — which is exactly how images were
+                        // dropped with no error anywhere.
+                        collectImageParts(_m, _pendingImages);
 
-                    // `channel` is the real discriminator, not author.role. It marks the
-                    // turn's rendered output whatever produced it — assistant+text for a
-                    // text reply, tool+multimodal_text for an image. A reasoning_recap
-                    // message is authored by the assistant too but carries channel null
-                    // and parts null: an internal stub, never a reply.
-                    //
-                    // The role fallback stays for responses that carry no channel at all,
-                    // so a shape older or newer than the one measured still yields text
-                    // rather than silence.
-                    var _m = parsed && parsed.message;
-                    var _ctype = _m && _m.content && _m.content.content_type;
-                    var _isFinal = _m && (_m.channel === 'final' ||
-                        (_m.channel == null && _m.author && _m.author.role === 'assistant'));
-                    var parts = _m && _m.content && _m.content.parts;
-                    if (parts && parts.length > 0 && _isFinal && _ctype !== 'multimodal_text') {
-                        fullText = parts.join('');
+                        // `channel` is the real discriminator, not author.role. It marks
+                        // the turn's rendered output whatever produced it — assistant+text
+                        // for a text reply, tool+multimodal_text for an image. A
+                        // reasoning_recap message is authored by the assistant too but
+                        // carries channel null and parts null: an internal stub, never a
+                        // reply. The role fallback stays for responses with no channel.
+                        var _ctype = _m.content && _m.content.content_type;
+                        var _isFinal = _m.channel === 'final' ||
+                            (_m.channel == null && _m.author && _m.author.role === 'assistant');
+                        var parts = _m.content && _m.content.parts;
+                        if (parts && parts.length > 0 && _isFinal && _ctype !== 'multimodal_text') {
+                            var _joined = parts.join('');
+                            if (_joined) fullText = _joined;
+                            if (_m.id) _parentMessageId = _m.id;
+                        }
+                        if (_m.channel) _lastMessageChannel = _m.channel;
+                    }
 
-                        if (parsed.message.id) {
-                            _parentMessageId = parsed.message.id;
+                    // The marker immediately before the answer patches. Anything before
+                    // it is reasoning/internal and must not become the reply.
+                    if (parsed.type === 'message_marker' &&
+                        parsed.marker === 'final_channel_token') {
+                        _finalChannelSeen = true;
+                    }
+
+                    // New delta-encoded patch event:
+                    //   {"o":"patch","v":[{"p":"/message/content/parts/0",
+                    //                       "o":"append","v":"PONG"}]}
+                    // The value is under v (not value), and the path is per-patch.
+                    if (parsed.o === 'patch' && Array.isArray(parsed.v)) {
+                        for (var pi = 0; pi < parsed.v.length; pi++) {
+                            var patch = parsed.v[pi] || {};
+                            if (typeof patch.p === 'string' &&
+                                patch.p.indexOf('/message/content/parts/') !== -1 &&
+                                typeof patch.v === 'string' &&
+                                (_finalChannelSeen || _lastMessageChannel === 'final')) {
+                                streamText += patch.v;
+                            }
                         }
                     }
 
-                    // Also support delta-style and JSON-patch style events.
+                    // Older delta shapes, kept for the legacy endpoint and for providers
+                    // that still send them.
                     var delta = '';
                     if (typeof parsed.delta === 'string') delta = parsed.delta;
                     else if (parsed.delta && typeof parsed.delta.text === 'string') delta = parsed.delta.text;
@@ -632,11 +770,17 @@
                     var trailingData = trailing.slice(5).trimStart();
                     if (trailingData && trailingData !== '[DONE]') {
                         var trailingParsed = JSON.parse(trailingData);
-                        if (trailingParsed && trailingParsed.message) collectImageParts(trailingParsed.message, _pendingImages);
-                        var trailingParts = trailingParsed && trailingParsed.message && trailingParsed.message.content && trailingParsed.message.content.parts;
-                        if (trailingParts && trailingParts.length > 0 && trailingParsed.message.author && trailingParsed.message.author.role === 'assistant') {
-                            fullText = trailingParts.join('');
-                            if (trailingParsed.message.id) _parentMessageId = trailingParsed.message.id;
+                        var trailingMessage = trailingParsed &&
+                            (trailingParsed.message ||
+                                (trailingParsed.v && trailingParsed.v.message));
+                        if (trailingMessage) collectImageParts(trailingMessage, _pendingImages);
+                        var trailingParts = trailingMessage &&
+                            trailingMessage.content && trailingMessage.content.parts;
+                        if (trailingParts && trailingParts.length > 0 &&
+                            trailingMessage.author && trailingMessage.author.role === 'assistant') {
+                            var _trailingJoined = trailingParts.join('');
+                            if (_trailingJoined) fullText = _trailingJoined;
+                            if (trailingMessage.id) _parentMessageId = trailingMessage.id;
                         }
                     }
                 } catch (e) {}
@@ -702,6 +846,15 @@
     // ─── Send Message ───────────────────────────────
 
     async function send(message, options) {
+        options = options || {};
+
+        // Pin the thread before doing any network work. A bad id must fail fast rather
+        // than fall through to whichever conversation the tab happens to have open.
+        if (options.newChat) newConversation();
+        if (options.conversationId) {
+            await setConversation(options.conversationId);
+        }
+
         var token = await _getToken();
 
         // OAI-Device-Id header required for API auth
@@ -714,8 +867,6 @@
             }
         } catch(e) {}
 
-        var powData = await _getRequirementsAndPOW(token);
-
         var headers = {
             'Content-Type': 'application/json',
             'Authorization': 'Bearer ' + token,
@@ -724,10 +875,15 @@
         };
 
         if (deviceId) headers['OAI-Device-Id'] = deviceId;
-        if (powData.requirementsToken) headers['Openai-Sentinel-Chat-Requirements-Token'] = powData.requirementsToken;
-        if (powData.proofToken) headers['Openai-Sentinel-Proof-Token'] = powData.proofToken;
+        if (_accountId) headers['ChatGPT-Account-Id'] = _accountId;
 
-        var _model = (options && options.model) ? options.model : DEFAULT_MODEL;
+        var _model = options.model || DEFAULT_MODEL;
+        var _effort = options.thinkingEffort || DEFAULT_EFFORT;
+        if (EFFORTS_SEEN.indexOf(_effort) === -1) {
+            console.warn('[Proxima ChatGPT] effort "' + _effort + '" has not been seen on ' +
+                'the wire (known: ' + EFFORTS_SEEN.join(', ') + ') — sending it anyway');
+        }
+        console.log('[Proxima ChatGPT] model ' + _model + ' at thinking_effort ' + _effort);
 
         // Attachments arrive already uploaded — main-v2 does the three-step dance and
         // hands back descriptors. Captured shape: images make the turn 'multimodal_text'
@@ -764,16 +920,57 @@
             console.log('[Proxima ChatGPT] attaching ' + _atts.length + ' file(s)');
         }
 
-        var payload = {
-            action: 'next',
-            messages: [{
-                id: crypto.randomUUID(),
-                author: { role: 'user' },
-                content: _content,
-                metadata: _msgMeta
-            }],
-            model: _model,
+        var _parent = _parentMessageId || 'client-created-root';
+        var _timezone = (Intl.DateTimeFormat().resolvedOptions().timeZone || 'UTC');
+        var _msg = {
+            id: crypto.randomUUID(),
+            author: { metadata: {}, name: null, role: 'user' },
+            channel: null,
+            content: _content,
+            create_time: Date.now() / 1000,
+            end_turn: null,
+            metadata: _msgMeta,
+            recipient: 'all',
+            status: 'finished_successfully',
+            update_time: null,
+            weight: 1
+        };
 
+        // The current chat surface. The server serves the gpt-6-* lane only when this
+        // goes through /f/conversation with a conduit token; the legacy endpoint accepts
+        // a similar body but silently downgrades the model.
+        var payload = {
+            turn_attribution: { turn_trigger: 'composer' },
+            action: 'next',
+            history_and_training_disabled: false,
+            model: _model,
+            parent_message_id: _parent,
+            timezone: _timezone,
+            timezone_offset_min: new Date().getTimezoneOffset(),
+            model_response_contracts: [{ id: 'web.mica.v1' }],
+            is_do_not_remember: false,
+            client_contextual_info: {
+                app_name: 'chatgpt.com',
+                app_surface: 'codex_browser',
+                supported_beacon_actions: ['open_plan_pricing'],
+                has_web_push_capabilities: false,
+                web_push_notification_permission: 'default'
+            },
+            local_function_names: ['local.continue_in_work'],
+            messages: [_msg],
+            supported_encodings: ['v1'],
+            genui_state_snapshots: [],
+            client_prepare_state: 'sent'
+        };
+        if (_effort) payload.thinking_effort = _effort;
+        if (_conversationId) payload.conversation_id = _conversationId;
+
+        // The legacy endpoint does not understand the prepare/conduit fields. Keep the
+        // old body as the fallback for accounts or deployments that reject the new one.
+        var legacyPayload = {
+            action: 'next',
+            messages: [_msg],
+            model: _model,
             parent_message_id: _parentMessageId || crypto.randomUUID(),
             timezone_offset_min: new Date().getTimezoneOffset(),
             history_and_training_disabled: false,
@@ -783,68 +980,84 @@
             force_rate_limit: false,
             websocket_request_id: crypto.randomUUID()
         };
-
-        // Effort is a TOP-LEVEL field, sent for every model. Captured from a real
-        // chatgpt.com turn (HAR, 2026-09-25): the app sends thinking_effort:'max' beside
-        // model:'gpt-6-astra-wm', and sends NO oai-last-model-config at all.
-        //
-        // Two earlier shapes were wrong, both failing silently rather than loudly:
-        //  - the effort went in oai-last-model-config, which the app no longer sends;
-        //  - the block was gated on the model name containing 'thinking', and
-        //    'gpt-6-astra-wm' does not contain it, so Astra would have gone out with no
-        //    effort at all.
-        // That second point is also the likely cause of the earlier reading that every
-        // gpt-6-*-wm slug 'downgrades to gpt-5-6': the slug was fine, the request was not.
-        var _effort = (options && options.thinkingEffort) ? options.thinkingEffort : DEFAULT_EFFORT;
-        if (_effort) {
-            payload.thinking_effort = _effort;
-            if (EFFORTS_SEEN.indexOf(_effort) === -1) {
-                console.warn('[Proxima ChatGPT] effort "' + _effort + '" has not been seen on ' +
-                    'the wire (known: ' + EFFORTS_SEEN.join(', ') + ') — sending it anyway');
-            }
-            console.log('[Proxima ChatGPT] model ' + _model + ' at thinking_effort ' + _effort);
-        }
-
-
+        if (_effort) legacyPayload.thinking_effort = _effort;
         if (_conversationId) {
-            payload.conversation_id = _conversationId;
+            legacyPayload.conversation_id = _conversationId;
             console.log('[Proxima ChatGPT] Continuing conversation:', _conversationId);
         } else {
             console.log('[Proxima ChatGPT] Starting new conversation');
         }
 
-        var controller = new AbortController();
-        var timeoutId = setTimeout(function() { controller.abort(); }, TIMEOUT);
+        var powData = await _getRequirementsAndPOW(token);
+        if (powData.requirementsToken) headers['Openai-Sentinel-Chat-Requirements-Token'] = powData.requirementsToken;
+        if (powData.proofToken) headers['Openai-Sentinel-Proof-Token'] = powData.proofToken;
 
-        var res = await fetch('/backend-api/conversation', {
-            method: 'POST',
-            credentials: 'include',
-            headers: headers,
-            body: JSON.stringify(payload),
-            signal: controller.signal
-        });
+        var conduitToken = await _prepareConversation(
+            token, _model, _effort, _conversationId, _parent
+        );
+        var useNewEndpoint = !!conduitToken;
+        if (conduitToken) headers['x-conduit-token'] = conduitToken;
+        console.log('[Proxima ChatGPT] endpoint ' +
+            (useNewEndpoint ? '/backend-api/f/conversation' : '/backend-api/conversation (legacy)') +
+            ' | parent ' + _parent);
 
-        // Token expired — refresh and retry once
-        if (res.status === 401) {
-            var newToken = await _getToken();
-            headers['Authorization'] = 'Bearer ' + newToken;
-            var retryController = new AbortController();
-            var retryTimeoutId = setTimeout(function() { retryController.abort(); }, TIMEOUT);
-            res = await fetch('/backend-api/conversation', {
+        var endpoint = useNewEndpoint ? '/backend-api/f/conversation' : '/backend-api/conversation';
+        var body = useNewEndpoint ? payload : legacyPayload;
+
+        async function post(signal) {
+            return await fetch(endpoint, {
                 method: 'POST',
                 credentials: 'include',
                 headers: headers,
-                body: JSON.stringify(payload),
-                signal: retryController.signal
+                body: JSON.stringify(body),
+                signal: signal
             });
-            if (!res.ok) {
-                clearTimeout(retryTimeoutId);
-                var err = await res.text().catch(function() { return ''; });
-                throw new Error('ChatGPT API error (' + res.status + '): ' + err.substring(0, 300));
+        }
+
+        async function refreshSession() {
+            token = await _getToken();
+            headers['Authorization'] = 'Bearer ' + token;
+            var freshPow = await _getRequirementsAndPOW(token);
+            if (freshPow.requirementsToken) headers['Openai-Sentinel-Chat-Requirements-Token'] = freshPow.requirementsToken;
+            if (freshPow.proofToken) headers['Openai-Sentinel-Proof-Token'] = freshPow.proofToken;
+            var freshConduit = await _prepareConversation(
+                token, _model, _effort, _conversationId, _parent
+            );
+            if (freshConduit) {
+                headers['x-conduit-token'] = freshConduit;
+                useNewEndpoint = true;
             }
-            var result = await _parseSSEStream(res);
-            clearTimeout(retryTimeoutId);
-            return result;
+        }
+
+        var controller = new AbortController();
+        var timeoutId = setTimeout(function() { controller.abort(); }, TIMEOUT);
+        var res = await post(controller.signal);
+
+        // Token expired — refresh and retry once. The conduit and sentinel tokens are
+        // minted from the same session, so they are refreshed together.
+        if (res.status === 401) {
+            clearTimeout(timeoutId);
+            await refreshSession();
+            endpoint = useNewEndpoint ? '/backend-api/f/conversation' : '/backend-api/conversation';
+            body = useNewEndpoint ? payload : legacyPayload;
+            controller = new AbortController();
+            timeoutId = setTimeout(function() { controller.abort(); }, TIMEOUT);
+            res = await post(controller.signal);
+        }
+
+        // A deployment or account that has not enabled /f/conversation still has the
+        // legacy endpoint. Fall back once with the legacy body rather than failing the
+        // turn. The model may downgrade on this path; the log says so.
+        if (useNewEndpoint && (res.status === 404 || res.status === 405)) {
+            clearTimeout(timeoutId);
+            console.warn('[Proxima ChatGPT] /f/conversation unavailable; falling back to ' +
+                '/conversation (gpt-6 models may downgrade on this path)');
+            endpoint = '/backend-api/conversation';
+            body = legacyPayload;
+            useNewEndpoint = false;
+            controller = new AbortController();
+            timeoutId = setTimeout(function() { controller.abort(); }, TIMEOUT);
+            res = await post(controller.signal);
         }
 
         if (!res.ok) {
@@ -860,8 +1073,14 @@
             throw new Error('WebSocket mode not supported');
         }
 
+        var headerConv = res.headers.get('x-conversation-id') ||
+            res.headers.get('x-conversationid');
+        if (headerConv) _conversationId = headerConv;
+
         var result = await _parseSSEStream(res);
         clearTimeout(timeoutId);
+        // Some streams omit conversation_id; the page URL is authoritative then.
+        if (!_conversationId) _conversationId = _conversationIdFromUrl();
         return result;
     }
 
@@ -874,12 +1093,15 @@
 
     window.__proximaChatGPT = {
         send: send, newConversation: newConversation,
+        setConversation: setConversation,
+        conversationInfo: conversationInfo,
         createUpload: createUpload, finalizeUpload: finalizeUpload,
         uploadedFileInfo: uploadedFileInfo,
         // Read by the main process right after a send, because the signed URLs inside
         // expire in under three minutes.
         lastImages: function () { return _lastImages; },
-        conversationId: function () { return _conversationId; }
+        conversationId: function () { return _conversationId; },
+        getConversation: function () { return _conversationId; }
     };
     console.log('[Proxima] ChatGPT engine loaded');
     // Pre-warm auth token and page scripts to speed up first request

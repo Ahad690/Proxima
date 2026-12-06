@@ -1,9 +1,9 @@
 # Proxima orchestration — agent handoff
 
 You are inheriting a working setup for **agent-to-agent orchestration**. A local coding
-agent (you) builds and verifies; a Claude thread running in a real browser acts as
-supervisor and makes design decisions; a second model reviews screen recordings of the
-result. Nothing in this loop needs a human relay.
+agent (you) builds and verifies; a Claude **or ChatGPT** thread running in a real browser
+acts as supervisor and makes design decisions; a second model reviews screen recordings
+of the result. Nothing in this loop needs a human relay.
 
 Read this whole file before acting. It carries facts that were expensive to learn and are
 not discoverable from the code.
@@ -16,10 +16,12 @@ not discoverable from the code.
 
 ```bash
 node C:/Users/subha/Documents/PROJECTS/Proxima/tools/orchestrate/preflight.cjs
+node C:/Users/subha/Documents/PROJECTS/Proxima/tools/orchestrate/preflight.cjs --provider chatgpt
 ```
 
 Exit 0 = ready. Exit 1 = at least one FAIL; do not start an unattended run. Add `--json`
-for machine-readable output.
+for machine-readable output. `--provider` makes the selected supervisor's session and
+engine build a FAIL and the other provider's a WARN.
 
 It checks twelve things: the Proxima IPC socket, whether the running process is older
 than the source on disk, the Claude session and engine build, the Qwen engine, Qwen's
@@ -55,13 +57,13 @@ repeatedly. The preflight's staleness check exists solely to tell those two apar
 ## 1. Topology
 
 ```
-  you (Claude Code, local)                         supervisor (claude.ai in a browser)
-  tools, files, git                                design decisions, no tools
-        │                                                        ▲
-        │  tools/orchestrate/supervisor.cjs                      │
-        ▼                                                        │
-  MCP server (spawned per call)  ──stdio──▶  ask_claude  ──IPC──▶ Proxima ──▶ browser tab
-        │
+  you (Claude Code, local)                 supervisor (claude.ai or chatgpt.com, browser)
+  tools, files, git                        design decisions, no tools
+        │                                                ▲
+        │  tools/orchestrate/supervisor.cjs              │
+        ▼                                                │
+  MCP server (spawned per call)  ──stdio──▶ ask_claude   ──IPC──▶ Proxima ──▶ Claude tab
+        │                                  ask_chatgpt  ──IPC──▶ Proxima ──▶ ChatGPT tab
         ├── ask_qwen ─────────▶ Qwen 3.8 (video/image/doc analysis)
         └── claude_artifacts ─▶ files the supervisor wrote, pulled to disk
 ```
@@ -82,6 +84,10 @@ node $S --message-file turn1.txt --new --state ./supervisor-state.json
 # every turn after — resumes the remembered thread
 node $S --message-file turn2.txt --state ./supervisor-state.json
 
+# ChatGPT uses the same contract and state file
+node $S --provider chatgpt --message-file turn1.txt --new --state ./supervisor-state.json
+node $S --provider chatgpt --message-file turn2.txt --state ./supervisor-state.json
+
 # with files attached (real uploads; the model reads them)
 node $S --message-file turn3.txt --attach ./report.md --attach ./review.json \
         --state ./supervisor-state.json
@@ -90,6 +96,10 @@ node $S --message-file turn3.txt --attach ./report.md --attach ./review.json \
 node $S --tool claude_artifacts --arg conversation_id=<uuid>
 node $S --tool ask_qwen --arg "message=..." --arg session=orchestrator
 ```
+
+The ChatGPT supervisor defaults to `gpt-6-2-thinking` at `thinking_effort: "max"` —
+the picker's GPT-6.2 / Extra High lane. Pass `--model` / `--effort` to override it.
+A single state file keeps `providers.claude` and `providers.chatgpt` apart.
 
 Thread selection is layered: `--conversation-id` wins, then the state file, and `--new`
 overrides both. Exit codes: `0` ok, `2` the tool reported an error, `1` transport failure.

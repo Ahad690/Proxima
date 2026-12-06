@@ -13,9 +13,12 @@
  * the only way to tell those apart from the outside.
  *
  * usage:
- *   node preflight.cjs [--browser-port 9333] [--port 19222] [--json]
+ *   node preflight.cjs [--provider claude|chatgpt] [--browser-port 9333] [--port 19222] [--json]
  *
  * exit 0 = everything reachable, 1 = at least one FAIL. WARNs never fail the run.
+ * --provider selects which supervisor is about to run. The selected provider's
+ * session/build is a FAIL; the other one is a WARN, so a ChatGPT run is not blocked
+ * by a logged-out Claude tab (and vice versa).
  */
 const fs = require('fs');
 // Shared with the MCP server and the QA reviewer, because this check used to
@@ -42,6 +45,15 @@ const explicitPort = (() => {
     const i = args.indexOf('--port');
     return i === -1 ? null : Number(args[i + 1]);
 })();
+const provider = (() => {
+    const i = args.indexOf('--provider');
+    return i === -1 ? 'claude' : String(args[i + 1] || '').toLowerCase();
+})();
+const wantChatgpt = provider === 'chatgpt';
+if (provider !== 'claude' && provider !== 'chatgpt') {
+    console.error('--provider must be claude or chatgpt (got "' + provider + '")');
+    process.exit(1);
+}
 
 const os = require('os');
 
@@ -254,34 +266,89 @@ function newestMtime(files) {
     }
 
     // ── 3. Providers reachable and logged in ─────────
-    for (const p of ['claude', 'qwen']) {
+    // Only load what this supervisor needs. Loading Claude + ChatGPT + Qwen at once
+    // costs hundreds of MB and makes the memory floor fail on an 8 GB machine; the
+    // other providers are not part of a ChatGPT turn.
+    const initProviders = wantChatgpt ? ['chatgpt'] : ['claude', 'qwen'];
+    for (const p of initProviders) {
         if ((status.providers || []).indexOf(p) === -1) {
             try { await ipc({ action: 'initProvider', provider: p }, 20000); } catch (e) { /* reported below */ }
         }
     }
 
+    if (!wantChatgpt) {
+        try {
+            const org = await evalIn('claude',
+                'window.__proximaClaude && window.__proximaClaude.getOrgId ? window.__proximaClaude.getOrgId() : null', 30000);
+            if (org) record('Claude session', 'PASS', 'org ' + String(org).slice(0, 8) + '…');
+            else record('Claude session', 'FAIL', 'no organization returned — log in to claude.ai in the Proxima tab');
+        } catch (e) {
+            record('Claude session', 'FAIL', e.message);
+        }
+
+        try {
+            const raw = await evalIn('claude',
+                'JSON.stringify({ keys: window.__proximaClaude ? Object.keys(window.__proximaClaude) : [] })', 20000);
+            const keys = JSON.parse(raw).keys;
+            const need = ['send', 'setConversation', 'listArtifacts', 'downloadArtifact', 'ensureConversation'];
+            const missing = need.filter((k) => keys.indexOf(k) === -1);
+            if (missing.length) {
+                record('Claude engine build', 'FAIL',
+                    'missing ' + missing.join(', ') + ' — the injected engine is older than the source. Restart Proxima.');
+            } else record('Claude engine build', 'PASS', keys.length + ' exports');
+        } catch (e) { record('Claude engine build', 'FAIL', e.message); }
+    }
+
+    // ChatGPT is the alternative supervisor. When selected, its session and engine build
+    // are FAIL; otherwise they are informational WARNs and never block a Claude run.
+    //
+    // Check the same /api/auth/session endpoint the engine uses. `isLoggedIn` reads the
+    // cookie jar through a provider-specific heuristic and was reporting "not logged in"
+    // for a tab that was demonstrably logged in and had a working accessToken.
     try {
-        const org = await evalIn('claude',
-            'window.__proximaClaude && window.__proximaClaude.getOrgId ? window.__proximaClaude.getOrgId() : null', 30000);
-        if (org) record('Claude session', 'PASS', 'org ' + String(org).slice(0, 8) + '…');
-        else record('Claude session', 'FAIL', 'no organization returned — log in to claude.ai in the Proxima tab');
+        const raw = await evalIn('chatgpt',
+            '(async () => { try { const r = await fetch("/api/auth/session", { credentials: "include" }); ' +
+            'const j = await r.json(); return JSON.stringify({ ok: r.ok, accessToken: !!j.accessToken, ' +
+            'email: j.user && j.user.email || null }); } catch (e) { ' +
+            'return JSON.stringify({ error: String(e && e.message || e) }); } })()', 30000);
+        const s = JSON.parse(raw);
+        if (s.accessToken) {
+            record('ChatGPT session', 'PASS',
+                'logged in' + (s.email ? ' as ' + s.email : ''));
+        } else {
+            record('ChatGPT session', wantChatgpt ? 'FAIL' : 'WARN',
+                'no accessToken — log in to chatgpt.com in the Proxima tab');
+        }
     } catch (e) {
-        record('Claude session', 'FAIL', e.message);
+        record('ChatGPT session', wantChatgpt ? 'FAIL' : 'WARN', e.message);
     }
 
     try {
-        const raw = await evalIn('claude',
-            'JSON.stringify({ keys: window.__proximaClaude ? Object.keys(window.__proximaClaude) : [] })', 20000);
-        const keys = JSON.parse(raw).keys;
-        const need = ['send', 'setConversation', 'listArtifacts', 'downloadArtifact', 'ensureConversation'];
+        const need = ['send', 'setConversation', 'conversationInfo', 'conversationId'];
+        let keys = [];
+        // A freshly loaded tab injects on did-finish-load. Give it a few seconds before
+        // declaring an old build; the first preflight after a restart otherwise races it.
+        for (let attempt = 0; attempt < 4; attempt++) {
+            const raw = await evalIn('chatgpt',
+                'JSON.stringify({ keys: window.__proximaChatGPT ? Object.keys(window.__proximaChatGPT) : [] })',
+                20000);
+            keys = JSON.parse(raw).keys;
+            if (need.every((k) => keys.indexOf(k) !== -1)) break;
+            if (attempt < 3) await new Promise((r) => setTimeout(r, 2000));
+        }
         const missing = need.filter((k) => keys.indexOf(k) === -1);
         if (missing.length) {
-            record('Claude engine build', 'FAIL',
+            record('ChatGPT engine build', wantChatgpt ? 'FAIL' : 'WARN',
                 'missing ' + missing.join(', ') + ' — the injected engine is older than the source. Restart Proxima.');
-        } else record('Claude engine build', 'PASS', keys.length + ' exports');
-    } catch (e) { record('Claude engine build', 'FAIL', e.message); }
+        } else record('ChatGPT engine build', 'PASS', keys.length + ' exports');
+    } catch (e) {
+        record('ChatGPT engine build', wantChatgpt ? 'FAIL' : 'WARN', e.message);
+    }
 
     // Qwen needs its anti-bot SDK ready, and must not be sitting behind a CAPTCHA.
+    // It is not part of a ChatGPT supervisor turn, so a ChatGPT run does not block on it
+    // (and does not pay the memory cost of loading it).
+    if (!wantChatgpt) {
     try {
         const raw = await evalIn('qwen', `JSON.stringify({
             engine: !!window.__proximaQwen,
@@ -320,11 +387,15 @@ function newestMtime(files) {
         record('Qwen signing + WAF', 'FAIL',
             'not checked — the Qwen probe failed before it could report (' + e.message + ')');
     }
+    } else {
+        record('Qwen checks', 'WARN',
+            'skipped for a ChatGPT run — Qwen is not part of this supervisor');
+    }
 
     // ── 4. MCP surface ───────────────────────────────
     try {
         const tools = await mcpToolNames(40000);
-        const need = ['ask_claude', 'ask_qwen', 'claude_conversation', 'claude_artifacts'];
+        const need = ['ask_claude', 'ask_chatgpt', 'ask_qwen', 'claude_conversation', 'claude_artifacts'];
         const missing = need.filter((t) => tools.indexOf(t) === -1);
         if (missing.length) record('MCP tools', 'FAIL', 'missing ' + missing.join(', '));
         else record('MCP tools', 'PASS', tools.length + ' tools, all orchestration tools present');

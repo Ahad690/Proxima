@@ -525,6 +525,72 @@ function testChatGPTUpload() {
     console.log('✅ ChatGPT Upload Shapes tests passed.');
 }
 
+// ChatGPT is the second supervisor, not just a chat box. The wiring that makes it
+// resumable and model-pinned is spread across five files; a break in any one of them
+// looks like "the supervisor forgot everything" hours later, so assert the wiring here.
+function testChatGptOrchestration() {
+    console.log('Testing ChatGPT Orchestration Wiring...');
+    const read = (p) => fs.readFileSync(path.join(__dirname, '../..', p), 'utf8');
+    const engine = read('electron/providers/chatgpt-engine.js');
+    const main = read('electron/main-v2.cjs');
+    const mcp = read('src/mcp-server-v3.js');
+    const supervisor = read('tools/orchestrate/supervisor.cjs');
+    const preflight = read('tools/orchestrate/preflight.cjs');
+    const models = JSON.parse(read('models.json'));
+
+    if (!engine.includes("DEFAULT_MODEL = 'gpt-6-2-thinking'")) {
+        throw new Error('ChatGPT default model is not gpt-6-2-thinking');
+    }
+    if (!models.chatgpt || !Array.isArray(models.chatgpt.models) ||
+        models.chatgpt.models[0] !== 'gpt-6-2-thinking') {
+        throw new Error('models.json does not put gpt-6-2-thinking first for ChatGPT');
+    }
+    if (models.chatgpt.effort !== 'max') {
+        throw new Error('ChatGPT default effort is not max');
+    }
+    if (!engine.includes('/backend-api/f/conversation/prepare') ||
+        !engine.includes('/backend-api/f/conversation')) {
+        throw new Error('ChatGPT engine does not use the /f/conversation + prepare flow');
+    }
+    if (!engine.includes("headers['x-conduit-token']")) {
+        throw new Error('ChatGPT engine does not forward the conduit token');
+    }
+    if (!engine.includes('function setConversation') ||
+        !engine.includes('setConversation: setConversation')) {
+        throw new Error('ChatGPT engine has no resumable setConversation export');
+    }
+    if (!main.includes('conversationId: cgConv')) {
+        throw new Error('main-v2 does not return the ChatGPT conversation id');
+    }
+    if (!mcp.includes("'ask_chatgpt'") || !mcp.includes('conversation_id') ||
+        !mcp.includes('thinkingEffort')) {
+        throw new Error('ask_chatgpt is missing conversation/effort options');
+    }
+    if (!supervisor.includes("'ask_' + args.provider") ||
+        !supervisor.includes('args.provider')) {
+        throw new Error('supervisor.cjs does not select ask_<provider>');
+    }
+    if (!supervisor.includes('providers[provider]')) {
+        throw new Error('supervisor.cjs does not keep per-provider state');
+    }
+    if (!preflight.includes("'ask_chatgpt'")) {
+        throw new Error('preflight does not require ask_chatgpt');
+    }
+    console.log('✅ ChatGPT Orchestration Wiring tests passed.');
+}
+
+function testChatGptOrchestrationTransport() {
+    console.log('Testing ChatGPT Orchestration Transport...');
+    const r = require('child_process').spawnSync(process.execPath,
+        ['--test', path.join(__dirname, 'chatgpt-orchestration-test.cjs')],
+        { encoding: 'utf8' });
+    if (r.status !== 0) {
+        throw new Error('chatgpt-orchestration-test failed:\n' +
+            (r.stdout || '') + (r.stderr || ''));
+    }
+    console.log('✅ ChatGPT Orchestration Transport tests passed.');
+}
+
 try {
     testReviewParser();
     testSafetyValidator();
@@ -540,6 +606,8 @@ try {
     testClaudeModels();
     testModelRegistry();
     testChatGPTUpload();
+    testChatGptOrchestration();
+    testChatGptOrchestrationTransport();
     console.log('\n✨ All automation tests passed!');
 } catch (e) {
     console.error('\n❌ Test failed:');

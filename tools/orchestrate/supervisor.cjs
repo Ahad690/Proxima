@@ -17,14 +17,20 @@
  * every turn, which is what makes an unattended multi-hour run survive a restart.
  *
  * usage:
- *   node supervisor.cjs --message-file turn.txt [--attach a.md --attach b.json]
+ *   node supervisor.cjs --provider claude|chatgpt
+ *                       --message-file turn.txt [--attach a.md --attach b.json]
  *                       [--conversation-id <uuid|url>] [--new] [--state s.json]
- *                       [--effort high] [--model <id>] [--no-tag]
+ *                       [--effort high|max] [--model <id>] [--no-tag]
+ *
+ * --provider defaults to claude. The same turn contract, state file, attachment
+ * handling and conversation-id persistence work for both. A single state file keeps
+ * the two providers apart under `providers.claude` and `providers.chatgpt`; the old
+ * flat `conversationId` field is still read and written for Claude compatibility.
  *
  * --conversation-id is OPTIONAL and wins over the state file when given, so a run can
- * be pointed at an existing thread (paste the uuid out of a claude.ai URL). With
- * neither, the state file's id is reused; with --new, a fresh thread is started and its
- * id recorded.
+ * be pointed at an existing thread (paste the uuid out of a claude.ai or
+ * chatgpt.com/c/ URL). With neither, the state file's id is reused; with --new, a
+ * fresh thread is started and its id recorded.
  */
 const { spawn } = require('child_process');
 const fs = require('fs');
@@ -34,14 +40,16 @@ const MCP_SERVER = path.resolve(__dirname, '../../src/mcp-server-v3.js');
 
 function parseArgs(argv) {
     const a = {
-        messageFile: null, message: null, attach: [], conversationId: null,
-        isNew: false, state: path.join(process.cwd(), 'supervisor-state.json'),
+        provider: 'claude', messageFile: null, message: null, attach: [],
+        conversationId: null, isNew: false,
+        state: path.join(process.cwd(), 'supervisor-state.json'),
         effort: null, model: null, tag: true, timeoutMs: 1800000,
         tool: null, toolArgs: {}
     };
     for (let i = 2; i < argv.length; i++) {
         const k = argv[i], v = argv[i + 1];
-        if (k === '--message-file') { a.messageFile = v; i++; }
+        if (k === '--provider') { a.provider = String(v || '').toLowerCase(); i++; }
+        else if (k === '--message-file') { a.messageFile = v; i++; }
         else if (k === '--message') { a.message = v; i++; }
         else if (k === '--attach') { a.attach.push(path.resolve(v)); i++; }
         else if (k === '--conversation-id') { a.conversationId = v; i++; }
@@ -193,8 +201,40 @@ function emitAndExit(text, code) {
 
 const loadState = (p) => { try { return JSON.parse(fs.readFileSync(p, 'utf8')); } catch (e) { return {}; } };
 
+/**
+ * Keep one thread per provider without breaking the old flat Claude state file.
+ * `providers.claude` / `providers.chatgpt` are authoritative; a legacy top-level
+ * `conversationId` is still read and mirrored for Claude.
+ */
+function providerState(st, provider) {
+    if (st && st.providers && st.providers[provider]) return st.providers[provider];
+    if (provider === 'claude' && st && st.conversationId) {
+        return {
+            conversationId: st.conversationId,
+            turns: st.turns,
+            updatedAt: st.updatedAt
+        };
+    }
+    return {};
+}
+
+function writeProviderState(st, provider, next) {
+    st.providers = st.providers || {};
+    st.providers[provider] = next;
+    if (provider === 'claude') {
+        st.conversationId = next.conversationId;
+        st.turns = next.turns;
+        st.updatedAt = next.updatedAt;
+    }
+}
+
 (async () => {
     const args = parseArgs(process.argv);
+
+    if (args.provider !== 'claude' && args.provider !== 'chatgpt') {
+        console.error('--provider must be claude or chatgpt (got "' + args.provider + '")');
+        process.exit(1);
+    }
 
     // Generic tool mode: call any tool the MCP server exposes and print its reply.
     if (args.tool) {
@@ -212,8 +252,9 @@ const loadState = (p) => { try { return JSON.parse(fs.readFileSync(p, 'utf8')); 
     if (!message) { console.error('--message-file or --message is required'); process.exit(1); }
 
     const st = loadState(args.state);
+    const pstate = providerState(st, args.provider);
     // Explicit id wins; then the remembered one; --new overrides both.
-    const convId = args.isNew ? null : (args.conversationId || st.conversationId || null);
+    const convId = args.isNew ? null : (args.conversationId || pstate.conversationId || null);
 
     const toolArgs = { message: message };
     if (convId) toolArgs.conversation_id = convId;
@@ -229,16 +270,17 @@ const loadState = (p) => { try { return JSON.parse(fs.readFileSync(p, 'utf8')); 
     const missing = args.attach.filter((f) => !fs.existsSync(f));
     if (missing.length) { console.error('attachment not found: ' + missing.join(', ')); process.exit(1); }
 
-    console.error('[supervisor] ask_claude via MCP' +
+    const toolName = 'ask_' + args.provider;
+    console.error('[supervisor] ' + toolName + ' via MCP' +
         (convId ? ' | thread ' + convId : ' | NEW thread') +
         (args.attach.length ? ' | ' + args.attach.length + ' attachment(s)' : ''));
 
     const t0 = Date.now();
-    const res = await mcpCall('ask_claude', toolArgs, args.timeoutMs);
+    const res = await mcpCall(toolName, toolArgs, args.timeoutMs);
     const secs = ((Date.now() - t0) / 1000).toFixed(1);
 
-    // ask_claude appends the conversation id to its reply; that is how a first turn
-    // learns the thread it just created.
+    // Both ask_claude and ask_chatgpt append the conversation id to a successful reply;
+    // that is how a first turn learns the thread it just created.
     const m = res.text.match(/_conversation_id:\s*([0-9a-f-]{36})_/);
     const learned = m ? m[1] : convId;
     // Never persist on a failed turn. Without this, a call that failed BECAUSE the
@@ -246,13 +288,17 @@ const loadState = (p) => { try { return JSON.parse(fs.readFileSync(p, 'utf8')); 
     // thread, so every later turn inherits the failure. Observed: two failing calls
     // incremented the counter and stored a dead uuid.
     if (learned && !res.isError) {
-        st.conversationId = learned;
-        st.turns = (st.turns || 0) + 1;
-        st.updatedAt = new Date().toISOString();
+        writeProviderState(st, args.provider, {
+            conversationId: learned,
+            turns: (pstate.turns || 0) + 1,
+            updatedAt: new Date().toISOString()
+        });
         fs.writeFileSync(args.state, JSON.stringify(st, null, 2));
     }
 
-    console.error('[supervisor] ' + secs + 's | thread ' + (learned || 'unknown') +
-        ' | turn ' + (st.turns || '?') + (res.isError ? ' | TOOL REPORTED ERROR' : ''));
+    const turnsNow = providerState(st, args.provider).turns;
+    console.error('[supervisor] ' + secs + 's | ' + args.provider + ' thread ' +
+        (learned || 'unknown') + ' | turn ' + (turnsNow || '?') +
+        (res.isError ? ' | TOOL REPORTED ERROR' : ''));
     emitAndExit(res.text, res.isError ? 2 : 0);
 })().catch((e) => { console.error('[supervisor] FAILED: ' + e.message); process.exit(1); });

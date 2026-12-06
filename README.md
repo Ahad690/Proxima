@@ -20,7 +20,7 @@ Use ChatGPT, Claude, Gemini, Qwen & Perplexity directly inside your coding tools
 
 <br>
 
-[Getting Started](#getting-started) · [CLI](#cli-tool) · [Orchestration](#claude-orchestration-loop) · [Automation](#local-review-automation) · [REST API](#rest-api) · [WebSocket](#websocket) · [SDKs](#sdks) · [MCP Tools](#mcp-tools)
+[Getting Started](#getting-started) · [CLI](#cli-tool) · [Orchestration](#orchestration-loop) · [Automation](#local-review-automation) · [REST API](#rest-api) · [WebSocket](#websocket) · [SDKs](#sdks) · [MCP Tools](#mcp-tools)
 
 </div>
 
@@ -81,8 +81,8 @@ Proxima is a local AI gateway that connects multiple AI providers to your develo
 <td>Native browser-level communication with SSE streaming and automatic DOM fallback where the provider supports it</td>
 </tr>
 <tr>
-<td>🎛️ <strong>Claude Orchestration</strong></td>
-<td>Use a Claude thread as a supervisor while your coding agent does the tool work — see <a href="docs/PROXIMA_CLAUDE_ORCHESTRATION.md">the guide</a></td>
+<td>🎛️ <strong>Claude + ChatGPT Orchestration</strong></td>
+<td>Use a Claude or ChatGPT thread as a supervisor while your coding agent does the tool work — see the <a href="docs/PROXIMA_CLAUDE_ORCHESTRATION.md">Claude guide</a> and the <a href="docs/PROXIMA_CHATGPT_ORCHESTRATION.md">ChatGPT guide</a></td>
 </tr>
 <tr>
 <td>🖥️ <strong>CLI Tool</strong></td>
@@ -143,7 +143,7 @@ Proxima is a local AI gateway that connects multiple AI providers to your develo
 </tr>
 <tr>
 <td><strong>🎛️</strong></td>
-<td><strong>Claude orchestration loop</strong><br>Run a Claude thread as a supervisor while your coding agent does the tool work. One Claude turn per checkpoint instead of one per tool call. The <a href="docs/PROXIMA_CLAUDE_ORCHESTRATION.md">orchestration guide</a> covers the CLI, message contract, attachments, and state file.</td>
+<td><strong>Claude + ChatGPT orchestration loop</strong><br>Run a Claude or ChatGPT thread as a supervisor while your coding agent does the tool work. One supervisor turn per checkpoint instead of one per tool call. The <a href="docs/PROXIMA_CLAUDE_ORCHESTRATION.md">Claude guide</a> and <a href="docs/PROXIMA_CHATGPT_ORCHESTRATION.md">ChatGPT guide</a> cover the CLI, message contract, attachments, model/effort defaults, and state file.</td>
 </tr>
 <tr>
 <td><strong>🔍</strong></td>
@@ -328,35 +328,44 @@ Your editor → MCP tool call → Proxima local server
 
 ---
 
-## Claude Orchestration Loop
+## Orchestration Loop
 
-Proxima can drive a long-lived Claude thread as a **supervisor** while your coding agent
-does the tool work. The agent runs tools, tests, and deploys locally; Claude is called
-only at checkpoints, so one Claude turn can cover dozens of tool calls.
+Proxima can drive a long-lived Claude **or ChatGPT** thread as a **supervisor** while
+your coding agent does the tool work. The agent runs tools, tests, and deploys locally;
+the supervisor is called only at checkpoints, so one turn can cover dozens of tool
+calls.
 
 The supervisor has no tools of its own — it sees only the message and the files you
 attach — so evidence travels as real files, not summaries.
 
 ```bash
-# First turn: start the thread and remember its id
+# Claude (the default provider): first turn starts the thread and remembers its id
 node tools/orchestrate/supervisor.cjs \
   --message-file turn1.md --new --state ./supervisor-state.json > reply1.md
 
-# Later turns: resume the remembered thread
-node tools/orchestrate/supervisor.cjs \
+# ChatGPT uses the same contract, state file, and attachment handling
+node tools/orchestrate/supervisor.cjs --provider chatgpt \
+  --message-file turn1.md --new --state ./supervisor-state.json > reply1.md
+
+# Later turns: resume the remembered thread for either provider
+node tools/orchestrate/supervisor.cjs --provider chatgpt \
   --message-file turn2.md --state ./supervisor-state.json
 
 # Attach the evidence the supervisor should judge
-node tools/orchestrate/supervisor.cjs \
+node tools/orchestrate/supervisor.cjs --provider chatgpt \
   --message-file turn3.md \
   --attach ./artifacts/diff.patch \
   --attach ./artifacts/test-output.txt \
   --state ./supervisor-state.json
 ```
 
-Proxima must be running and logged in to Claude. On Windows, keep each command on one
-line — `\` is not a continuation character in cmd or PowerShell. See
-[docs/PROXIMA_CLAUDE_ORCHESTRATION.md](docs/PROXIMA_CLAUDE_ORCHESTRATION.md) for the
+The ChatGPT supervisor defaults to `gpt-6-2-thinking` at `thinking_effort: "max"` —
+the live picker's **GPT-6.2 / Extra High** lane. Claude keeps its `models.json` chain.
+
+Proxima must be running and logged in to the selected provider. On Windows, keep each
+command on one line — `\` is not a continuation character in cmd or PowerShell. See
+[docs/PROXIMA_CLAUDE_ORCHESTRATION.md](docs/PROXIMA_CLAUDE_ORCHESTRATION.md) and
+[docs/PROXIMA_CHATGPT_ORCHESTRATION.md](docs/PROXIMA_CHATGPT_ORCHESTRATION.md) for the
 message contract, attachment rules, state-file behaviour, and troubleshooting.
 
 ### Model configuration
@@ -798,7 +807,7 @@ ws.onmessage = (e) => {
 
 <table>
 <tr><th>Tool</th><th>What it does</th></tr>
-<tr><td><code>ask_chatgpt</code></td><td>Query ChatGPT (file context via <code>files</code>)</td></tr>
+<tr><td><code>ask_chatgpt</code></td><td>Query ChatGPT (real file attachments; resume a thread by id; explicit model/effort)</td></tr>
 <tr><td><code>ask_claude</code></td><td>Query Claude (real file attachments; resume a thread by id)</td></tr>
 <tr><td><code>ask_gemini</code></td><td>Query Gemini (file context via <code>files</code>)</td></tr>
 <tr><td><code>ask_qwen</code></td><td>Query Qwen 3.8 (real image/video/audio/document attachments; image generation and editing)</td></tr>

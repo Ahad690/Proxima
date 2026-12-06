@@ -8,7 +8,8 @@ says so instead of inventing one.
 
 Proxima is a local Electron app that keeps logged-in AI provider sessions in real browser
 tabs and exposes them as MCP tools. This guide uses only its Claude tab and the
-`ask_claude` tool.
+`ask_claude` tool. For the same loop with a ChatGPT supervisor, see
+[`PROXIMA_CHATGPT_ORCHESTRATION.md`](PROXIMA_CHATGPT_ORCHESTRATION.md).
 
 **Repository:** <https://github.com/Ahad690/Proxima> — clone it before starting if you
 do not already have it. This fork carries the provider work documented here; the upstream

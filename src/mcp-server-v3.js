@@ -1279,15 +1279,36 @@ server.tool(
 server.tool(
     'ask_chatgpt',
     {
-        message: z.string().describe('Message to send to ChatGPT'),
-        files: z.array(z.string()).optional().describe('Optional: file paths to include as context. Supports line ranges like "path/file.js:10-50". For large files, always specify relevant line ranges only.')
+        message: z.string().describe('Message to send to ChatGPT. This is the same supervisor/orchestrator contract as ask_claude: a long-lived thread, explicit model/effort, and real attachments.'),
+        files: z.array(z.string()).optional().describe('Optional: file paths whose TEXT is pasted into the prompt. Supports line ranges like "path/file.js:10-50". For images/PDFs use `attachments` instead — this parameter would inline binary as garbage.'),
+        attachments: z.array(z.string()).optional().describe('Optional: local file paths uploaded to ChatGPT as REAL attachments, so the model sees the file itself. Upload happens before the message is sent; a failed upload fails the call rather than quietly sending a text-only turn.'),
+        conversation_id: z.string().optional().describe('Resume a specific chatgpt.com conversation. Accepts the bare uuid or a full https://chatgpt.com/c/<uuid> URL. The engine loads the conversation, chains onto its current leaf, and FAILS if the conversation is missing or inaccessible. Use this to keep one long-lived supervisor thread across calls and tab reloads.'),
+        new_chat: z.boolean().optional().describe('Start a fresh ChatGPT conversation instead of continuing the current one. The conversation id is held in memory only, so pass conversation_id when the thread must survive a tab reload.'),
+        model: z.string().optional().describe('chatgpt.com model slug. When omitted, the ordered chain from models.json is used (default: gpt-6-2-thinking, then gpt-6-pro, then gpt-5-6-thinking). Passing a model here disables the chain for that call. The live picker\'s "GPT-6.2 / Extra High" sends gpt-6-2-thinking with effort max.'),
+        effort: z.enum(['min', 'standard', 'extended', 'max', 'pro', 'extra_high']).optional().describe('Thinking effort. Defaults to the effort configured in models.json (currently max). The wire values are min, standard, extended, max; "pro" and "extra_high" are accepted aliases for max.'),
+        tag: z.boolean().optional().describe('Set false to suppress the [PROXIMA] marker that is otherwise prefixed to every message Proxima sends to ChatGPT. The marker lets a human reading the thread tell orchestrated turns from ones they typed. Claude has the same marker; ChatGPT has no native equivalent.')
     },
-    async ({ message, files }) => {
+    async ({ message, files, attachments, conversation_id, new_chat, model, effort, tag }) => {
         const disabled = checkDisabled('chatgpt');
         if (disabled) return disabled;
         try {
-            const fullMessage = buildMessageWithFiles(message, files);
-            return toolResponse(await chatgpt.chat(fullMessage));
+            let fullMessage = buildMessageWithFiles(message, files);
+            if (tag !== false && fullMessage.indexOf('[PROXIMA]') !== 0) {
+                fullMessage = '[PROXIMA]\n' + fullMessage;
+            }
+            const hasAttachments = Array.isArray(attachments) && attachments.length > 0;
+            const opts = {};
+            if (conversation_id) opts.conversationId = conversation_id;
+            if (new_chat) opts.newChat = true;
+            if (model) opts.model = model;
+            if (effort) opts.thinkingEffort = (effort === 'pro' || effort === 'extra_high') ? 'max' : effort;
+            if (hasAttachments) opts.attachments = attachments;
+            // Pinning or resetting the thread changes what the answer depends on, so a
+            // cached reply keyed on prompt text alone would be wrong. Attachments are
+            // the same trap: one question over two different files must not answer from
+            // the first file's cached reply.
+            const useCache = !conversation_id && !new_chat && !model && !effort && !hasAttachments;
+            return toolResponse(await chatgpt.chat(fullMessage, useCache, opts));
         } catch (err) {
             return toolError(err);
         }
