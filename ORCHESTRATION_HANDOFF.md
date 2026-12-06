@@ -69,7 +69,7 @@ repeatedly. The preflight's staleness check exists solely to tell those two apar
 
 ```
   you (Claude Code, local)                 supervisor (claude.ai or chatgpt.com, browser)
-  tools, files, git                        design decisions, no tools
+  tools, files, git                        Claude: no tools · ChatGPT: optional GitHub connector
         │                                                ▲
         │  tools/orchestrate/supervisor.cjs              │
         ▼                                                │
@@ -79,8 +79,10 @@ repeatedly. The preflight's staleness check exists solely to tell those two apar
         └── claude_artifacts ─▶ files the supervisor wrote, pulled to disk
 ```
 
-The supervisor **cannot verify anything** — it only sees what you send. That asymmetry is
-the whole reason the loop needs an independent falsifier (§4).
+Claude **cannot verify anything** — it only sees what you send. ChatGPT can optionally use
+a GitHub connector to read pushed code, commits, and PRs, but it still cannot run tests or
+see uncommitted local changes. Both are supervisors, not independent falsifiers; the loop
+still needs a machine-checkable verdict (§4).
 
 ---
 
@@ -125,11 +127,13 @@ state file plus the explicit id is what survives that.
 
 Good: writing a precise spec, choosing between options, revising a design when you bring
 it evidence. In one run it produced a 12-point mechanic spec with a testable acceptance
-checklist, then correctly rejected one of my proposed fixes as a logical no-op.
+checklist, then correctly rejected one of my proposed fixes as a logical no-op. ChatGPT
+with its GitHub connector enabled can also read the pushed repository, commit, or PR.
 
-Not good: anything requiring verification. It has no tools and no filesystem. **Send it
-artifacts, not claims** — test output, a diff, a review verdict. If you tell it something
-worked, it will believe you.
+Not good: running tests, seeing uncommitted local files, or touching the machine. Claude
+has no tools; ChatGPT has only what its connector can read, and only for pushed code.
+**Send test output and logs, and push the branch when ChatGPT can inspect it.** If you
+tell it something worked with no evidence, it will believe you.
 
 ---
 
@@ -146,6 +150,10 @@ node tools/qa-video-review/qwen-review.cjs ...   # exit 0 PASS / 2 FAIL / 3 INCO
 jq .counts net.json                       # failed requests are FACTS, not a verdict
 jq .counts.errors log.json                # uncaught exceptions leave no pixels
 ```
+
+**ChatGPT-only:** if the GitHub connector is enabled, push the branch and give the
+supervisor the repository URL and commit SHA. It can read the pushed code; the test output
+still has to come from you. If the connector is off, attach the diff.
 
 **Full pipeline docs, including the recording setup:**
 `C:\Users\subha\Documents\PROJECTS\Proxima\tools\qa-video-review\README.md`

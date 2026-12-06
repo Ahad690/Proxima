@@ -692,7 +692,9 @@ message file and run one command.
 **Does the supervisor execute code?**
 No. It has no access to your machine: no shell, no filesystem, no repository. It sees the
 message and the attachments and nothing else. Every claim about the repository is
-something the executor told it.
+something the executor told it. This is Claude-specific: ChatGPT can optionally use a
+GitHub connector to read pushed code, but it still cannot run tests or see uncommitted
+local changes.
 
 **Does this need an API key?**
 No. Proxima uses the browser session you already logged in with. That is also why the

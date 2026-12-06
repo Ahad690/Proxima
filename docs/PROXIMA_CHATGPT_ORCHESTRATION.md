@@ -17,8 +17,9 @@ The loop is verified against the code in this repository — mainly
 - **Executor** — the agent with tools. It reads files, edits code, runs tests, deploys,
   and collects evidence. OpenCode, Claude Code, or another tool-using agent can do this.
 - **Supervisor** — a long-lived chatgpt.com conversation. It plans, chooses between
-  options, and reviews evidence. It has **no access to your machine** and cannot verify
-  anything itself.
+  options, and reviews evidence. It has **no access to your machine or local files**. If
+  its GitHub connector is enabled, it can read the repository you pushed; it still cannot
+  run your tests or see uncommitted changes.
 
 ```powershell
 # First turn: create the ChatGPT thread and record its id.
@@ -162,17 +163,23 @@ triage, final review. A forty-tool-call phase should cost a handful of superviso
 not forty.
 
 The executor owns verification. Tests, exit codes, diffs, and logs are collected locally.
-The supervisor only judges the evidence it is handed. Send artifacts, not claims.
+The supervisor cannot run them. Send the test output and logs, and — when the project is
+on GitHub and the connector is enabled — push the branch/commit and give it the repo URL
+and SHA so it can inspect the code directly. A pushed commit plus test output is stronger
+than a prose claim or a diff alone.
 
 ---
 
 ## What the supervisor is good at, and what it is not
 
 Good: writing a precise spec, choosing between options, revising a design when you bring
-it evidence.
+it evidence. With the GitHub connector, it can also read a pushed repository, commit,
+diff, or PR directly instead of relying on a pasted copy.
 
-Not good: anything requiring verification. It has no tools and no filesystem. If you tell
-it something worked, it will believe you. Anchor each cycle to something machine-checkable:
+Not good: running tests, seeing uncommitted local files, or touching your machine. The
+GitHub connector is optional, per-account, and only sees what you pushed; if it is off,
+the supervisor sees only the message and attachments. If you tell it something worked and
+send no evidence, it will believe you. Anchor each cycle to something machine-checkable:
 
 ```powershell
 npm run test:automation
@@ -182,8 +189,36 @@ node tools/orchestrate/preflight.cjs --provider chatgpt
 
 ---
 
+## GitHub connector
+
+Of the providers Proxima drives, only ChatGPT can have a GitHub connector. It is optional,
+per-account, and must be authorized for the repository. When it is enabled, the supervisor
+can read a public or authorized private repository, its branches, commits, diffs, files,
+pull requests, and issues.
+
+It still cannot:
+
+- run your tests,
+- see uncommitted local changes,
+- read local files or secrets,
+- access your machine.
+
+A strong handoff has three parts:
+
+1. Commit and push the branch. A draft PR is ideal.
+2. Send the repository URL, branch, and commit SHA in the turn.
+3. Attach the test output and logs.
+
+If the connector is off, the repo is not on GitHub, or the account has not authorized it,
+attach the diff instead. Do not assume a new account or session has the connector until it
+has actually read the repository.
+
+---
+
 ## Differences from the Claude supervisor
 
+- **GitHub connector.** Only ChatGPT can have one. If enabled, it can read pushed code,
+  commits, and PRs; Claude in this setup has no repository access. Neither can run tests.
 - **Marker.** `ask_chatgpt` prefixes `[PROXIMA]` to each message by default, just like
   `ask_claude`. Use `--no-tag` or `tag:false` to opt out.
 - **Thread resume.** ChatGPT threads are addressed by uuid or
@@ -211,6 +246,53 @@ node tools/orchestrate/preflight.cjs --provider chatgpt
 | `--f/conversation unavailable` in the log | The account/deployment rejected the new endpoint; the engine fell back to the legacy path. GPT-6 may downgrade; check the reply's model. |
 | The model is not `gpt-6-2-thinking` | Pass `--model gpt-6-2-thinking` explicitly, or check `models.json` and the provider's model chain. |
 | `MCP server exited` | Run `node src/mcp-server-v3.js` by hand to see the error; then `node tools/orchestrate/preflight.cjs --provider chatgpt`. |
+
+---
+
+## Handoff prompt for another agent
+
+Use this in any project. Replace `<PROJECT_PATH>`, `<BRANCH>`, `<TURN_FILE>`, and
+`<STATE_FILE>` before sending.
+
+```text
+You are continuing work in <PROJECT_PATH> on branch <BRANCH>. Use ChatGPT through
+Proxima as the supervisor, not Claude.
+
+Setup:
+1. Read this project's README/AGENTS.md and any local docs first.
+2. Make sure Proxima is running and the ChatGPT tab is logged in.
+3. Run:
+   node C:\Users\subha\Documents\PROJECTS\Proxima\tools\orchestrate\preflight.cjs --provider chatgpt
+   If the ChatGPT session check fails, stop and ask the human to log in.
+4. If RAM is tight:
+   node C:\Users\subha\Documents\PROJECTS\Proxima\cli\proxima-providers.cjs lean chatgpt
+
+Orchestration:
+- Do the tool work locally. Call the supervisor only at checkpoints: plan approval,
+  mid-phase correction, failure triage, and final review. Not once per tool call.
+- Keep the state file inside the project, e.g. <STATE_FILE>,
+  and do not commit it.
+- First turn:
+  node C:\Users\subha\Documents\PROJECTS\Proxima\tools\orchestrate\supervisor.cjs --provider chatgpt --message-file <TURN_FILE> --new --state <STATE_FILE>
+- Later turns:
+  node C:\Users\subha\Documents\PROJECTS\Proxima\tools\orchestrate\supervisor.cjs --provider chatgpt --message-file <TURN_FILE> --state <STATE_FILE> --attach <EVIDENCE>
+- The default supervisor model is gpt-6-2-thinking at effort max. Override only
+  when there is a reason.
+
+Evidence:
+- ChatGPT may have a GitHub connector. If the project is on GitHub and the connector
+  is authorized for it, push the branch/commit and include the repository URL,
+  branch, and commit SHA in the turn so the supervisor can read the code directly.
+  Do not assume the connector is enabled.
+- The supervisor still cannot run tests. Attach test output, logs, and diffs.
+- If the connector is off or the repo is not pushed, attach the diff instead.
+
+Rules:
+- Verify locally before asking the supervisor to judge.
+- Do not merge unless the human asks.
+- If a reply is empty, check the reply tail and the state file; do not silently
+  start a new thread.
+```
 
 ---
 

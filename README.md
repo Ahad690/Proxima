@@ -335,8 +335,10 @@ your coding agent does the tool work. The agent runs tools, tests, and deploys l
 the supervisor is called only at checkpoints, so one turn can cover dozens of tool
 calls.
 
-The supervisor has no tools of its own — it sees only the message and the files you
-attach — so evidence travels as real files, not summaries.
+Claude has no tools; ChatGPT can optionally use a GitHub connector to read pushed code,
+commits, and PRs. Neither can run your tests or see uncommitted local files. Send test
+output and logs, and push the branch when ChatGPT can inspect it. Evidence travels as real
+artifacts, not summaries.
 
 ```bash
 # Claude (the default provider): first turn starts the thread and remembers its id
