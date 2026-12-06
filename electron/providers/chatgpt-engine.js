@@ -8,7 +8,11 @@
     if (window.__proximaChatGPT) return;
 
     var CHATGPT_BASE = 'https://chatgpt.com';
-    var TIMEOUT = 360000;
+    // A deep review on the GPT-6.2 thinking lane can legitimately take longer than six
+    // minutes. At 360000 the fetch aborted mid-generation, the API path reported a
+    // failure, and the wrong-thread guard fired after the model had already started.
+    // Match the supervisor/MCP 30-minute window instead.
+    var TIMEOUT = 1800000;
 
 
     // ─── Attachment upload (in-page steps) ──────────

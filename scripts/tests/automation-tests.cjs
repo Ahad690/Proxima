@@ -591,6 +591,18 @@ function testChatGptOrchestrationTransport() {
     console.log('✅ ChatGPT Orchestration Transport tests passed.');
 }
 
+function testMcpOrchestrationSurface() {
+    console.log('Testing MCP Orchestration Surface...');
+    const r = require('child_process').spawnSync(process.execPath,
+        ['--test', path.join(__dirname, 'mcp-tools-test.cjs')],
+        { encoding: 'utf8' });
+    if (r.status !== 0) {
+        throw new Error('mcp-tools-test failed:\n' +
+            (r.stdout || '') + (r.stderr || ''));
+    }
+    console.log('✅ MCP Orchestration Surface tests passed.');
+}
+
 try {
     testReviewParser();
     testSafetyValidator();
@@ -608,6 +620,7 @@ try {
     testChatGPTUpload();
     testChatGptOrchestration();
     testChatGptOrchestrationTransport();
+    testMcpOrchestrationSurface();
     console.log('\n✨ All automation tests passed!');
 } catch (e) {
     console.error('\n❌ Test failed:');

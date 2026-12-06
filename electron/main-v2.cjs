@@ -312,6 +312,33 @@ function saveEnabledProviders(settings) {
 // Cookie backup/restore — survive app restarts
 const cookieBackupDir = path.join(userDataPath, 'cookie-backups');
 
+// Cloudflare challenge cookies are bound to the browser session/IP that created them.
+// Replaying an old cf_clearance / __cf_bm after a restart makes chatgpt.com reset the
+// connection (chrome-error), and __cf_bm was also being counted as an "auth" cookie for
+// ChatGPT and Claude — so a logged-out tab looked logged-in and the real session token
+// was never restored. Never persist, restore, or import these; let the page mint fresh
+// ones. `_dd_s` is a Datadog session cookie with the same replay problem.
+const VOLATILE_COOKIE_RE = /^(?:__cf_bm|__cflb|cf_clearance|_cfuvid|__oailb|_dd_s)/i;
+const isVolatileCookie = (name) => VOLATILE_COOKIE_RE.test(String(name || ''));
+
+async function clearVolatileCookies(ses) {
+    try {
+        const existing = await ses.cookies.get({});
+        for (const cookie of existing) {
+            if (!isVolatileCookie(cookie.name)) continue;
+            try {
+                const domain = cookie.domain.startsWith('.') ? cookie.domain.substring(1) : cookie.domain;
+                const url = `http${cookie.secure ? 's' : ''}://${domain}${cookie.path || '/'}`;
+                await ses.cookies.remove(url, cookie.name);
+            } catch (e) {
+                // Individual failures are harmless; the page can still mint a new one.
+            }
+        }
+    } catch (e) {
+        console.error('[Cookie] clearVolatileCookies failed:', e.message);
+    }
+}
+
 async function backupCookies(provider, ses) {
     try {
         // Ensure backup directory exists
@@ -319,8 +346,9 @@ async function backupCookies(provider, ses) {
             fs.mkdirSync(cookieBackupDir, { recursive: true });
         }
 
-        // Get all cookies from the session
-        const allCookies = await ses.cookies.get({});
+        // Get all cookies from the session. Volatile Cloudflare/Datadog cookies are
+        // deliberately excluded; see VOLATILE_COOKIE_RE above.
+        const allCookies = (await ses.cookies.get({})).filter(c => !isVolatileCookie(c.name));
 
         // Save them with metadata
         const backup = {
@@ -349,12 +377,19 @@ async function backupCookies(provider, ses) {
 
 async function restoreCookies(provider, ses) {
     try {
+        // Drop replayed Cloudflare/Datadog cookies before deciding whether the session
+        // has a real auth cookie. Otherwise __cf_bm alone made ChatGPT/Claude look
+        // logged in and the real session token was never restored.
+        await clearVolatileCookies(ses);
+
         const backupPath = path.join(cookieBackupDir, `${provider}.json`);
         if (!fs.existsSync(backupPath)) {
             return false;
         }
 
         const backup = JSON.parse(fs.readFileSync(backupPath, 'utf8'));
+        // Older backups may still contain volatile cookies; drop them on read too.
+        backup.cookies = (backup.cookies || []).filter(c => !isVolatileCookie(c.name));
 
         // Check if backup is too old (> 90 days)
         const maxAge = 90 * 24 * 60 * 60 * 1000; // 90 days in ms
@@ -369,8 +404,8 @@ async function restoreCookies(provider, ses) {
         // that don't indicate login status
         const providerAuthDomains = {
             perplexity: { domain: 'perplexity.ai', authCookies: ['__Secure-next-auth.session-token', 'pplx_'] },
-            chatgpt: { domain: 'openai.com', authCookies: ['__Secure-next-auth.session-token', '__cf_bm'] },
-            claude: { domain: 'claude.ai', authCookies: ['sessionKey', '__cf_bm'] },
+            chatgpt: { domain: 'openai.com', authCookies: ['__Secure-next-auth.session-token'] },
+            claude: { domain: 'claude.ai', authCookies: ['sessionKey'] },
             gemini: { domain: 'google.com', authCookies: ['SID', 'HSID', 'SSID', '__Secure-1PSID', '__Secure-3PSID'] },
             // Qwen's session cookie is httpOnly and not JS-visible; ssxmod_itna is the
             // Alibaba session marker that actually rides along with an authed session.
@@ -395,6 +430,7 @@ async function restoreCookies(provider, ses) {
 
         for (const cookie of backup.cookies) {
             try {
+                if (isVolatileCookie(cookie.name)) continue;
                 const domain = cookie.domain.startsWith('.') ? cookie.domain.substring(1) : cookie.domain;
                 const url = `http${cookie.secure !== false ? 's' : ''}://${domain}${cookie.path || '/'}`;
 
@@ -526,14 +562,18 @@ function createWindow() {
                 // afterwards never fires. That left the engine uninjected until the
                 // first send; the first preflight then reported a false "engine build
                 // missing" on a perfectly good build.
-                const wc = browserManager.getWebContents(provider);
+                //
+                // Use the webContents from the view we just created. The registry lookup
+                // could return null while the view was still being attached, which made
+                // ChatGPT (the first provider in the loop) the one that missed injection.
+                const wc = (view && view.webContents) || browserManager.getWebContents(provider);
                 if (wc) {
                     providerAPI.setupAutoInject(provider, wc);
-                    if (!wc.isLoading()) {
-                        providerAPI.ensureAPI(provider, wc).catch((e) => {
-                            console.error(`[ProviderAPI] immediate inject failed for ${provider}:`, e.message);
-                        });
-                    }
+                    const ensure = () => providerAPI.ensureAPI(provider, wc).catch((e) => {
+                        console.error(`[ProviderAPI] immediate inject failed for ${provider}:`, e.message);
+                    });
+                    if (!wc.isLoading()) ensure();
+                    else wc.once('did-finish-load', ensure);
                 }
 
                 await sleep(1500); // Give time for page to start loading
@@ -3437,6 +3477,10 @@ ipcMain.handle('set-cookies', async (event, provider, cookiesJson) => {
         let errorCount = 0;
         for (const cookie of cookies) {
             try {
+                // Never import a replayed Cloudflare/Datadog cookie; it is bound to the
+                // browser session that created it and poisons the provider view.
+                if (isVolatileCookie(cookie.name)) continue;
+
                 // Build the URL for setting the cookie
                 const domain = cookie.domain.startsWith('.') ? cookie.domain.substring(1) : cookie.domain;
                 const url = `http${cookie.secure !== false ? 's' : ''}://${domain}${cookie.path || '/'}`;

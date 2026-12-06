@@ -1315,6 +1315,159 @@ server.tool(
     }
 );
 
+// --- chatgpt_conversation ---
+// ask_chatgpt can pin a thread, but a caller that just wants to inspect the active
+// ChatGPT conversation (or confirm it is addressing the thread it thinks it is) has no
+// equivalent of claude_conversation. This is read-only: it does not change the active
+// conversation. Pass conversation_id to inspect a specific thread.
+server.tool(
+    'chatgpt_conversation',
+    {
+        conversation_id: z.string().optional().describe('Inspect this ChatGPT conversation instead of the one currently active. Bare uuid or a full https://chatgpt.com/c/<uuid> URL.')
+    },
+    async ({ conversation_id }) => {
+        const disabled = checkDisabled('chatgpt');
+        if (disabled) return disabled;
+        try {
+            const arg = conversation_id ? JSON.stringify(conversation_id) : 'null';
+            const res = await chatgpt.executeScript(
+                '(async function(){' +
+                '  var C = window.__proximaChatGPT;' +
+                '  if (!C) return JSON.stringify({error:"chatgpt engine not injected"});' +
+                '  if (!C.conversationInfo) return JSON.stringify({error:"engine predates conversationInfo; reload the ChatGPT tab"});' +
+                '  var id = ' + arg + ' || C.conversationId();' +
+                '  if (!id) return JSON.stringify({conversationId:null, note:"no active conversation yet - send a message first"});' +
+                '  var info = null;' +
+                '  try { info = await C.conversationInfo(id); } catch(e) { info = {error:String(e && e.message || e)}; }' +
+                '  return JSON.stringify({conversationId:id, info:info});' +
+                '})()'
+            );
+            const raw = res && res.result;
+            let parsed;
+            try { parsed = typeof raw === 'string' ? JSON.parse(raw) : raw; }
+            catch (e) { parsed = { raw: raw }; }
+            return toolResponse(JSON.stringify(parsed, null, 2));
+        } catch (err) {
+            return toolError(err);
+        }
+    }
+);
+
+// --- providers ---
+// Provider tabs are full Chromium renderers. Auth lives in the persist: partition, so
+// unloading one frees its memory without logging out; the next message reloads it.
+// This is the MCP twin of cli/proxima-providers.cjs.
+const PROVIDER_NAMES = ['chatgpt', 'claude', 'gemini', 'perplexity', 'qwen'];
+
+function normalizeProviderList(value) {
+    if (!value) return [];
+    if (Array.isArray(value)) {
+        return value.map((v) => String(v).trim()).filter(Boolean);
+    }
+    return String(value).split(',').map((v) => v.trim()).filter(Boolean);
+}
+
+server.tool(
+    'providers',
+    {
+        action: z.enum(['status', 'load', 'unload', 'lean']).describe(
+            'status: loaded providers, active provider and RAM. ' +
+            'load: load providers (or "all"). ' +
+            'unload: unload providers. ' +
+            'lean: unload every loaded provider except `keep`; omit keep to unload all.'
+        ),
+        providers: z.union([z.array(z.string()), z.string()]).optional().describe('Provider names for load/unload, or the string "all" for load.'),
+        keep: z.union([z.array(z.string()), z.string()]).optional().describe('lean: providers to keep loaded. Omit to unload all loaded providers.')
+    },
+    async ({ action, providers, keep }) => {
+        try {
+            const names = normalizeProviderList(providers);
+            const keepNames = normalizeProviderList(keep);
+            const bad = Array.from(new Set(names.concat(keepNames))).filter(
+                (n) => n !== 'all' && PROVIDER_NAMES.indexOf(n) === -1
+            );
+            if (bad.length) {
+                return toolError(new Error('Unknown provider(s): ' + bad.join(', ') +
+                    '. Known: ' + PROVIDER_NAMES.join(', ')));
+            }
+
+            if (action === 'status') {
+                const status = await ipcClient.send('getStatus');
+                const memory = await ipcClient.send('memory');
+                return toolResponse(JSON.stringify({
+                    success: true,
+                    loaded: status.providers || [],
+                    activeProvider: status.activeProvider || null,
+                    memory: memory.memory || null
+                }, null, 2));
+            }
+
+            if (action === 'load') {
+                if (!names.length) {
+                    return toolError(new Error('providers.load needs providers[] or "all"'));
+                }
+                const targets = (names.length === 1 && names[0] === 'all')
+                    ? PROVIDER_NAMES.slice()
+                    : names;
+                const results = [];
+                for (const p of targets) {
+                    const r = await ipcClient.send('initProvider', p, {});
+                    results.push({ provider: p, success: !!r.success, error: r.error || null });
+                }
+                const memory = await ipcClient.send('memory');
+                const failed = results.filter((r) => !r.success);
+                return toolResponse(JSON.stringify({
+                    success: failed.length === 0,
+                    results,
+                    memory: memory.memory || null
+                }, null, 2));
+            }
+
+            if (action === 'unload') {
+                if (!names.length) {
+                    return toolError(new Error('providers.unload needs providers[]'));
+                }
+                const r = await ipcClient.send('unloadProvider', null, { providers: names });
+                if (!r.success) return toolError(new Error(r.error || 'unloadProvider failed'));
+                return toolResponse(JSON.stringify({
+                    success: true,
+                    unloaded: r.unloaded || [],
+                    reports: r.reports || [],
+                    memory: r.memory || null
+                }, null, 2));
+            }
+
+            if (action === 'lean') {
+                const status = await ipcClient.send('getStatus');
+                const loaded = status.providers || [];
+                const keepSet = new Set(keepNames);
+                const targets = loaded.filter((p) => !keepSet.has(p));
+                if (!targets.length) {
+                    const memory = await ipcClient.send('memory');
+                    return toolResponse(JSON.stringify({
+                        success: true,
+                        unloaded: [],
+                        note: 'already lean',
+                        memory: memory.memory || null
+                    }, null, 2));
+                }
+                const r = await ipcClient.send('unloadProvider', null, { providers: targets });
+                if (!r.success) return toolError(new Error(r.error || 'unloadProvider failed'));
+                return toolResponse(JSON.stringify({
+                    success: true,
+                    unloaded: r.unloaded || [],
+                    reports: r.reports || [],
+                    memory: r.memory || null
+                }, null, 2));
+            }
+
+            return toolError(new Error('Unknown action: ' + action));
+        } catch (err) {
+            return toolError(err);
+        }
+    }
+);
+
 server.tool(
     'ask_claude',
     {

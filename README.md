@@ -831,6 +831,8 @@ ws.onmessage = (e) => {
 <table>
 <tr><th>Tool</th><th>What it does</th></tr>
 <tr><td><code>ask_chatgpt</code></td><td>Query ChatGPT (real file attachments; resume a thread by id; explicit model/effort)</td></tr>
+<tr><td><code>chatgpt_conversation</code></td><td>Inspect a ChatGPT thread by id, or the active thread (read-only)</td></tr>
+<tr><td><code>providers</code></td><td>Status, load, unload, or lean provider tabs to reclaim RAM</td></tr>
 <tr><td><code>ask_claude</code></td><td>Query Claude (real file attachments; resume a thread by id)</td></tr>
 <tr><td><code>ask_gemini</code></td><td>Query Gemini (file context via <code>files</code>)</td></tr>
 <tr><td><code>ask_qwen</code></td><td>Query Qwen 3.8 (real image/video/audio/document attachments; image generation and editing)</td></tr>
