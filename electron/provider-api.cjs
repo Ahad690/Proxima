@@ -13,6 +13,16 @@ const _scripts = {};
 // caller can fall back to DOM, which throws the reason away — and the reason is
 // exactly what a caller needs when the fallback is not safe to take.
 const _lastError = {};
+// Some engine failures must NOT be followed by a DOM fallback: a legacy endpoint that
+// silently serves a different model, for example. The engine prefixes those messages
+// with TERMINAL:; this records that fact separately so the main process can throw
+// instead of typing the prompt into whichever conversation the tab happens to show.
+const _terminalError = {};
+const TERMINAL_PREFIX = 'TERMINAL:';
+
+function _isTerminalMessage(message) {
+    return String(message || '').indexOf(TERMINAL_PREFIX) === 0;
+}
 
 
 function _loadScript(provider) {
@@ -126,6 +136,7 @@ async function sendViaAPI(provider, webContents, message, options = {}) {
         const startTime = Date.now();
 
         delete _lastError[provider];
+        delete _terminalError[provider];
         const result = await webContents.executeJavaScript(
             `window.${apiObj}.send(${escapedMessage}, ${escapedOptions})`
         );
@@ -142,14 +153,19 @@ async function sendViaAPI(provider, webContents, message, options = {}) {
     } catch (e) {
         console.error(`[ProviderAPI] ✘ ${provider} API error:`, e.message);
         _lastError[provider] = e.message;
+        _terminalError[provider] = _isTerminalMessage(e.message);
         return null;
     }
 }
 
 /** Auto-inject engine on page navigation */
 function setupAutoInject(provider, webContents) {
-    // Only on did-finish-load — engine scripts have their own duplicate guard
+    // Only on did-finish-load - engine scripts have their own duplicate guard.
     webContents.on('did-finish-load', async () => {
+        // Electron also fires this for its chrome-error document. Injecting there puts
+        // the engine on an error page and makes every later fetch fail with
+        // "Failed to fetch"; the retry path in browser-manager will navigate away.
+        if (String(webContents.getURL() || '').indexOf('chrome-error://') === 0) return;
 
         const alreadyReady = await isAPIReady(provider, webContents).catch(() => false);
         if (!alreadyReady) {
@@ -190,8 +206,12 @@ async function resetConversation(provider, webContentsGetter) {
 
 function lastError(provider) { return _lastError[provider] || null; }
 
+function isTerminalError(provider) { return !!_terminalError[provider]; }
+
 module.exports = {
     lastError,
+    isTerminalError,
+    TERMINAL_PREFIX,
     injectAPI,
     isAPIReady,
     ensureAPI,

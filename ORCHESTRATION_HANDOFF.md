@@ -1,9 +1,9 @@
 # Proxima orchestration — agent handoff
 
 You are inheriting a working setup for **agent-to-agent orchestration**. A local coding
-agent (you) builds and verifies; a Claude thread running in a real browser acts as
-supervisor and makes design decisions; a second model reviews screen recordings of the
-result. Nothing in this loop needs a human relay.
+agent (you) builds and verifies; a Claude **or ChatGPT** thread running in a real browser
+acts as supervisor and makes design decisions; a second model reviews screen recordings
+of the result. Nothing in this loop needs a human relay.
 
 Read this whole file before acting. It carries facts that were expensive to learn and are
 not discoverable from the code.
@@ -16,10 +16,23 @@ not discoverable from the code.
 
 ```bash
 node C:/Users/subha/Documents/PROJECTS/Proxima/tools/orchestrate/preflight.cjs
+node C:/Users/subha/Documents/PROJECTS/Proxima/tools/orchestrate/preflight.cjs --provider chatgpt
 ```
 
 Exit 0 = ready. Exit 1 = at least one FAIL; do not start an unattended run. Add `--json`
-for machine-readable output.
+for machine-readable output. `--provider` makes the selected supervisor's session and
+engine build a FAIL and the other provider's a WARN.
+
+If memory is tight, unload the tabs you are not using instead of treating the free-memory
+line as a hard stop:
+
+```bash
+node cli/proxima-providers.cjs lean chatgpt   # keep only chatgpt loaded
+node cli/proxima-providers.cjs list           # loaded providers + memory breakdown
+```
+
+The free-memory line is **advisory** (good-to-have) by default. It is not a strict
+boundary and does not block a run. `--strict-memory` restores the old FAIL behavior.
 
 It checks twelve things: the Proxima IPC socket, whether the running process is older
 than the source on disk, the Claude session and engine build, the Qwen engine, Qwen's
@@ -55,19 +68,21 @@ repeatedly. The preflight's staleness check exists solely to tell those two apar
 ## 1. Topology
 
 ```
-  you (Claude Code, local)                         supervisor (claude.ai in a browser)
-  tools, files, git                                design decisions, no tools
-        │                                                        ▲
-        │  tools/orchestrate/supervisor.cjs                      │
-        ▼                                                        │
-  MCP server (spawned per call)  ──stdio──▶  ask_claude  ──IPC──▶ Proxima ──▶ browser tab
-        │
+  you (Claude Code, local)                 supervisor (claude.ai or chatgpt.com, browser)
+  tools, files, git                        Claude: no tools · ChatGPT: optional GitHub connector
+        │                                                ▲
+        │  tools/orchestrate/supervisor.cjs              │
+        ▼                                                │
+  MCP server (spawned per call)  ──stdio──▶ ask_claude   ──IPC──▶ Proxima ──▶ Claude tab
+        │                                  ask_chatgpt  ──IPC──▶ Proxima ──▶ ChatGPT tab
         ├── ask_qwen ─────────▶ Qwen 3.8 (video/image/doc analysis)
         └── claude_artifacts ─▶ files the supervisor wrote, pulled to disk
 ```
 
-The supervisor **cannot verify anything** — it only sees what you send. That asymmetry is
-the whole reason the loop needs an independent falsifier (§4).
+Claude **cannot verify anything** — it only sees what you send. ChatGPT can optionally use
+a GitHub connector to read pushed code, commits, and PRs, but it still cannot run tests or
+see uncommitted local changes. Both are supervisors, not independent falsifiers; the loop
+still needs a machine-checkable verdict (§4).
 
 ---
 
@@ -82,6 +97,10 @@ node $S --message-file turn1.txt --new --state ./supervisor-state.json
 # every turn after — resumes the remembered thread
 node $S --message-file turn2.txt --state ./supervisor-state.json
 
+# ChatGPT uses the same contract and state file
+node $S --provider chatgpt --message-file turn1.txt --new --state ./supervisor-state.json
+node $S --provider chatgpt --message-file turn2.txt --state ./supervisor-state.json
+
 # with files attached (real uploads; the model reads them)
 node $S --message-file turn3.txt --attach ./report.md --attach ./review.json \
         --state ./supervisor-state.json
@@ -89,10 +108,22 @@ node $S --message-file turn3.txt --attach ./report.md --attach ./review.json \
 # call any other Proxima MCP tool
 node $S --tool claude_artifacts --arg conversation_id=<uuid>
 node $S --tool ask_qwen --arg "message=..." --arg session=orchestrator
+node $S --tool chatgpt_conversation --arg conversation_id=<uuid>
+node $S --tool providers --arg action=status
+node $S --tool providers --arg action=lean --arg keep=chatgpt
 ```
 
+The ChatGPT supervisor defaults to `gpt-6-pro` at `thinking_effort: "ultra"` -
+the guaranteed Astra lane. `gpt-6-2-thinking` is the fallback; the engine retries `max`
+if the account rejects `ultra`. Pass `--model` / `--effort` to override it.
+The chain is consumed in `models.json` order; a runtime "last working" model is appended,
+not sorted into the middle. A single state file keeps `providers.claude` and
+`providers.chatgpt` apart, and a state write re-reads the file and merges the current
+provider so overlapping Claude/ChatGPT supervisors do not erase each other's turn count.
+
 Thread selection is layered: `--conversation-id` wins, then the state file, and `--new`
-overrides both. Exit codes: `0` ok, `2` the tool reported an error, `1` transport failure.
+overrides both. `--new` and `--conversation-id` together are rejected. Exit codes: `0` ok,
+`2` the tool reported an error, `1` transport failure.
 
 **Keep the state file.** Claude's conversation id lives in memory in the page, so a tab
 reload silently starts a fresh thread and the supervisor loses everything it knew. The
@@ -104,11 +135,13 @@ state file plus the explicit id is what survives that.
 
 Good: writing a precise spec, choosing between options, revising a design when you bring
 it evidence. In one run it produced a 12-point mechanic spec with a testable acceptance
-checklist, then correctly rejected one of my proposed fixes as a logical no-op.
+checklist, then correctly rejected one of my proposed fixes as a logical no-op. ChatGPT
+with its GitHub connector enabled can also read the pushed repository, commit, or PR.
 
-Not good: anything requiring verification. It has no tools and no filesystem. **Send it
-artifacts, not claims** — test output, a diff, a review verdict. If you tell it something
-worked, it will believe you.
+Not good: running tests, seeing uncommitted local files, or touching the machine. Claude
+has no tools; ChatGPT has only what its connector can read, and only for pushed code.
+**Send test output and logs, and push the branch when ChatGPT can inspect it.** If you
+tell it something worked with no evidence, it will believe you.
 
 ---
 
@@ -125,6 +158,10 @@ node tools/qa-video-review/qwen-review.cjs ...   # exit 0 PASS / 2 FAIL / 3 INCO
 jq .counts net.json                       # failed requests are FACTS, not a verdict
 jq .counts.errors log.json                # uncaught exceptions leave no pixels
 ```
+
+**ChatGPT-only:** if the GitHub connector is enabled, push the branch and give the
+supervisor the repository URL and commit SHA. It can read the pushed code; the test output
+still has to come from you. If the connector is off, attach the diff.
 
 **Full pipeline docs, including the recording setup:**
 `C:\Users\subha\Documents\PROJECTS\Proxima\tools\qa-video-review\README.md`
@@ -178,9 +215,12 @@ Three things that decide whether the review is trustworthy, all learned the hard
 - Enums, quoted from the server's own validation errors:
   `effort: low|medium|high|xhigh|max`, `thinking_mode: extended|standard|auto|off`.
   Per-request `effort` writes through to the conversation; `thinking_mode` does not.
-- Wire model ids: `claude-opus-5-5`, `claude-opus-5`, `claude-sonnet-5`, `claude-fable-5`,
-  `claude-opus-4-8` and `claude-haiku-4-5-20251001` — that last one breaks the pattern, so
-  **never guess an id from a picker label**. Default here is `claude-opus-5-5` at `high` effort.
+- Wire model ids: `claude-mythos-5-2`, `claude-opus-5-5`, `claude-opus-5`, `claude-sonnet-5`,
+  `claude-fable-5`, `claude-opus-4-8` and `claude-haiku-4-5-20251001` — that last one breaks
+  the pattern, so **never guess an id from a picker label**. The default chain is
+  selected on the Settings page (Mythos 5.2 with Opus 5.5 as fallback); `models.json`
+  holds the same pair at `high` effort. The engine falls through only on
+  `model_not_available`.
 - Uploads go to `wiggle/upload-file` (multipart, field name exactly `file`). The response's
   `file_kind` is decided by **server-side content sniffing** and picks the slot: images and
   PDFs → `files: [uuid]`, text → `attachments: [{extracted_content}]`.

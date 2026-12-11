@@ -485,44 +485,31 @@ function testChatGPTImageTurn() {
 }
 
 
-// The Claude default model is stated in THREE places that nothing forces to agree:
-// the engine constant, the wire-confirmed id list beside it, and the ask_claude tool
-// description that every agent reads to learn what the default is. Bumping the engine
-// and leaving the description behind does not break a single call — it just tells
-// every caller the wrong thing, which is the quietest kind of wrong. So pin them
-// together rather than pinning one id.
-function testClaudeModelDefault() {
-    console.log('Testing Claude Model Default...');
-
-    const engine = fs.readFileSync(path.join(__dirname, '../../electron/providers/claude-engine.js'), 'utf8');
-    const mcp = fs.readFileSync(path.join(__dirname, '../../src/mcp-server-v3.js'), 'utf8');
-
-    const model = (engine.match(/var DEFAULT_MODEL = '([^']+)'/) || [])[1];
-    const effort = (engine.match(/var DEFAULT_EFFORT = '([^']+)'/) || [])[1];
-    if (!model) throw new Error('could not read DEFAULT_MODEL out of claude-engine.js');
-    if (!effort) throw new Error('could not read DEFAULT_EFFORT out of claude-engine.js');
-
-    // The default has to be an id someone actually saw echoed off message_start.
-    // An unavailable id costs a 403 on EVERY call, so a typo here is total outage.
-    const block = engine.slice(engine.indexOf('Wire-confirmed ids'), engine.indexOf('That last one is why'));
-    if (block.indexOf(model) === -1) {
-        throw new Error('DEFAULT_MODEL "' + model + '" is not in the wire-confirmed id list');
+// The Claude model default now lives in models.json, with a runtime fallback
+// chain and optional Anthropic Models API discovery. The behavioural and wiring tests
+// are their own file so they can be run directly:
+//   node scripts/tests/claude-models-test.cjs
+function testClaudeModels() {
+    console.log('Testing Claude Model Config and Fallback...');
+    const r = require('child_process').spawnSync(process.execPath,
+        [path.join(__dirname, 'claude-models-test.cjs')], { encoding: 'utf8' });
+    if (r.status !== 0) {
+        throw new Error('claude-models-test failed:\n' + (r.stdout || '') + (r.stderr || ''));
     }
-    if (engine.indexOf("EFFORTS = [") === -1 || engine.indexOf("'" + effort + "'") === -1) {
-        throw new Error('DEFAULT_EFFORT "' + effort + '" is not one of the server-quoted efforts');
-    }
+    console.log('Claude Model Config tests passed.');
+}
 
-    // What ask_claude advertises must be what the engine actually sends.
-    if (mcp.indexOf('Defaults to ' + model + '.') === -1) {
-        throw new Error('ask_claude model description does not advertise the engine default (' +
-            model + ') — engine and tool description have drifted');
+// Universal family/version ordering and the last-working fallback used by ChatGPT and
+// Qwen. Own file so it can be run directly:
+//   node scripts/tests/model-registry-test.cjs
+function testModelRegistry() {
+    console.log('Testing Universal Model Registry...');
+    const r = require('child_process').spawnSync(process.execPath,
+        [path.join(__dirname, 'model-registry-test.cjs')], { encoding: 'utf8' });
+    if (r.status !== 0) {
+        throw new Error('model-registry-test failed:\n' + (r.stdout || '') + (r.stderr || ''));
     }
-    if (mcp.indexOf('Reasoning effort. Defaults to ' + effort + '.') === -1) {
-        throw new Error('ask_claude effort description does not advertise the engine default (' +
-            effort + ')');
-    }
-
-    console.log('✅ Claude Model Default tests passed (' + model + ' @ ' + effort + ').');
+    console.log('Universal Model Registry tests passed.');
 }
 
 // The attachment shapes came from one HAR capture and nothing at runtime validates
@@ -538,6 +525,135 @@ function testChatGPTUpload() {
     console.log('✅ ChatGPT Upload Shapes tests passed.');
 }
 
+// ChatGPT is the second supervisor, not just a chat box. The wiring that makes it
+// resumable and model-pinned is spread across five files; a break in any one of them
+// looks like "the supervisor forgot everything" hours later, so assert the wiring here.
+function testChatGptOrchestration() {
+    console.log('Testing ChatGPT Orchestration Wiring...');
+    const read = (p) => fs.readFileSync(path.join(__dirname, '../..', p), 'utf8');
+    const engine = read('electron/providers/chatgpt-engine.js');
+    const main = read('electron/main-v2.cjs');
+    const mcp = read('src/mcp-server-v3.js');
+    const supervisor = read('tools/orchestrate/supervisor.cjs');
+    const preflight = read('tools/orchestrate/preflight.cjs');
+    const models = JSON.parse(read('models.json'));
+
+    if (!engine.includes("DEFAULT_MODEL = 'gpt-6-pro'")) {
+        throw new Error('ChatGPT default model is not gpt-6-pro');
+    }
+    if (!models.chatgpt || !Array.isArray(models.chatgpt.models) ||
+        models.chatgpt.models[0] !== 'gpt-6-pro') {
+        throw new Error('models.json does not put gpt-6-pro first for ChatGPT');
+    }
+    if (models.chatgpt.effort !== 'ultra') {
+        throw new Error('ChatGPT default effort is not ultra');
+    }
+    const expectedChatGptChain = ['gpt-6-pro', 'gpt-6-2-thinking', 'gpt-5-6-thinking'];
+    if (JSON.stringify(models.chatgpt.models) !== JSON.stringify(expectedChatGptChain)) {
+        throw new Error('models.json ChatGPT chain is not 6 Pro -> 6.2 -> 5.6');
+    }
+    if (!engine.includes('/backend-api/f/conversation/prepare') ||
+        !engine.includes('/backend-api/f/conversation')) {
+        throw new Error('ChatGPT engine does not use the /f/conversation + prepare flow');
+    }
+    if (!engine.includes("headers['x-conduit-token']")) {
+        throw new Error('ChatGPT engine does not forward the conduit token');
+    }
+    if (!engine.includes('function setConversation') ||
+        !engine.includes('setConversation: setConversation')) {
+        throw new Error('ChatGPT engine has no resumable setConversation export');
+    }
+    if (!engine.includes('TERMINAL') || !engine.includes('is not available on this')) {
+        throw new Error('ChatGPT engine does not refuse a silent gpt-6 legacy downgrade');
+    }
+    if (!main.includes('conversationId: cgConv')) {
+        throw new Error('main-v2 does not return the ChatGPT conversation id');
+    }
+    if (!main.includes('result.viaAPI')) {
+        throw new Error('main-v2 does not distinguish an API turn from a DOM turn');
+    }
+    if (!main.includes('isTerminalError')) {
+        throw new Error('main-v2 does not stop on a terminal engine error');
+    }
+    if (!main.includes('enabledProviders: enabled')) {
+        throw new Error('getStatus does not report enabledProviders');
+    }
+    if (!main.includes('providerAllowsCookieDomain') ||
+        !main.includes('safeStorage.isEncryptionAvailable')) {
+        throw new Error('cookie import/backup is missing domain validation or encryption');
+    }
+    const cacheWrite = mcp.indexOf('this.cache.set(message');
+    const cacheGuard = mcp.lastIndexOf('if (useCache)', cacheWrite);
+    if (cacheWrite === -1 || cacheGuard === -1 || cacheWrite - cacheGuard > 400) {
+        throw new Error('MCP response cache is written even when useCache is false');
+    }
+    if (!mcp.includes('new_chat and conversation_id are mutually exclusive')) {
+        throw new Error('ask_chatgpt accepts contradictory new_chat + conversation_id');
+    }
+    if (!mcp.includes("'ask_chatgpt'") || !mcp.includes('conversation_id') ||
+        !mcp.includes('thinkingEffort')) {
+        throw new Error('ask_chatgpt is missing conversation/effort options');
+    }
+    if (!supervisor.includes("'ask_' + args.provider") ||
+        !supervisor.includes('args.provider')) {
+        throw new Error('supervisor.cjs does not select ask_<provider>');
+    }
+    if (!supervisor.includes('providers[provider]')) {
+        throw new Error('supervisor.cjs does not keep per-provider state');
+    }
+    if (!supervisor.includes('saveProviderState')) {
+        throw new Error('supervisor.cjs does not merge/atomically save provider state');
+    }
+    if (!preflight.includes("'ask_chatgpt'")) {
+        throw new Error('preflight does not require ask_chatgpt');
+    }
+    if (!preflight.includes('chatgpt_conversation') || !preflight.includes("'providers'")) {
+        throw new Error('preflight does not require the new MCP orchestration tools');
+    }
+    if (!preflight.includes('status.enabledProviders') ||
+        !preflight.includes('chatgpt-media') ||
+        preflight.includes('email: j.user')) {
+        throw new Error('preflight is not provider-scoped (enabled/media/email)');
+    }
+    console.log('✅ ChatGPT Orchestration Wiring tests passed.');
+}
+
+function testChatGptOrchestrationTransport() {
+    console.log('Testing ChatGPT Orchestration Transport...');
+    const r = require('child_process').spawnSync(process.execPath,
+        ['--test', path.join(__dirname, 'chatgpt-orchestration-test.cjs')],
+        { encoding: 'utf8' });
+    if (r.status !== 0) {
+        throw new Error('chatgpt-orchestration-test failed:\n' +
+            (r.stdout || '') + (r.stderr || ''));
+    }
+    console.log('✅ ChatGPT Orchestration Transport tests passed.');
+}
+
+function testProviderApiContract() {
+    console.log('Testing Provider API Error Contract...');
+    const r = require('child_process').spawnSync(process.execPath,
+        ['--test', path.join(__dirname, 'provider-api-test.cjs')],
+        { encoding: 'utf8' });
+    if (r.status !== 0) {
+        throw new Error('provider-api-test failed:\n' +
+            (r.stdout || '') + (r.stderr || ''));
+    }
+    console.log('✅ Provider API Error Contract tests passed.');
+}
+
+function testMcpOrchestrationSurface() {
+    console.log('Testing MCP Orchestration Surface...');
+    const r = require('child_process').spawnSync(process.execPath,
+        ['--test', path.join(__dirname, 'mcp-tools-test.cjs')],
+        { encoding: 'utf8' });
+    if (r.status !== 0) {
+        throw new Error('mcp-tools-test failed:\n' +
+            (r.stdout || '') + (r.stderr || ''));
+    }
+    console.log('✅ MCP Orchestration Surface tests passed.');
+}
+
 try {
     testReviewParser();
     testSafetyValidator();
@@ -550,8 +666,13 @@ try {
     testClaudeReconcile();
     testQwenMedia();
     testChatGPTImageTurn();
-    testClaudeModelDefault();
+    testClaudeModels();
+    testModelRegistry();
     testChatGPTUpload();
+    testChatGptOrchestration();
+    testChatGptOrchestrationTransport();
+    testProviderApiContract();
+    testMcpOrchestrationSurface();
     console.log('\n✨ All automation tests passed!');
 } catch (e) {
     console.error('\n❌ Test failed:');
